@@ -83,3 +83,44 @@ export interface AITestResponse {
   response_preview: string | null;
   tested_at: string;
 }
+
+export interface ProjectRead {
+  id: number;
+  name: string;
+  root_path: string;
+  repository_url: string | null;
+  language: string | null;
+  description: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectCreate {
+  name: string;
+  root_path: string;
+  repository_url?: string | null;
+  language?: string | null;
+  description?: string | null;
+}
+
+export interface CodeAnalysisRead {
+  id: number;
+  project_id: number;
+  status: string;
+  trigger_source: string;
+  summary: string | null;
+  total_files_scanned: number;
+  total_findings: number;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface DashboardOverviewResponse {
+  total_projects: number;
+  total_analyses: number;
+  total_open_findings: number;
+  total_repairs: number;
+  recent_analyses: CodeAnalysisRead[];
+}

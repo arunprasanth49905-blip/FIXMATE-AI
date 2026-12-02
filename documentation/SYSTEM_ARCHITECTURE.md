@@ -1,37 +1,33 @@
-# FIXMATE AI — System Architecture (Phase 1)
+# FIXMATE AI — System Architecture (Phase 2)
 
 ## High-Level Architecture
 
 ```
-+-----------------------------------+        HTTP/JSON (CORS: localhost:5173)        +-----------------------------------+
-|   Frontend (React 19 + Vite)      |  ------------------------------------------->  |   Backend (FastAPI, Port 8001)    |
-|   Port 5173                       |  <-------------------------------------------  |   /api/v1                         |
-|   - Typed API Client              |                                                |   - Health & System Routers       |
-|   - Dashboard & Settings Views    |                                                |   - Centralized Exception Handler |
-+-----------------------------------+                                                |   - Secret-Redacting Logger       |
-                                                                                     +-----------------+-----------------+
-                                                                                                       |
-                                                                              +------------------------+------------------------+
-                                                                              |                                                 |
-                                                                              v                                                 v
-                                                                 +-------------------------+                       +-------------------------+
-                                                                 |  SQLite Database        |                       |  GeminiService          |
-                                                                 |  (fixmate.db)           |                       |  (google-genai SDK)     |
-                                                                 +-------------------------+                       +-------------------------+
++-----------------------------------+     HTTP/JSON (CORS: localhost:5173)     +---------------------------------------+
+|   Frontend (React 19 + Vite)      | ---------------------------------------> |   Backend (FastAPI, Port 8001)        |
+|   - Dashboard, Projects, Settings | <--------------------------------------- |   - /api/v1/{health,system,projects,  |
+|   - Typed API Client              |                                          |     analyses,findings,repairs}        |
++-----------------------------------+                                          +-------------------+-------------------+
+                                                                                                   |
+                                                      +--------------------------------------------+--------------------+
+                                                      |                                                                 |
+                                                      v                                                                 v
+                                       +------------------------------+                                  +------------------------------+
+                                       | SQLAlchemy 2.0 + Alembic     |                                  | GeminiService                |
+                                       | - Engine + SessionLocal      |                                  | (google-genai SDK)           |
+                                       | - backend/fixmate.db         |                                  +------------------------------+
+                                       +------------------------------+
 ```
 
-## Backend Structure (`backend/app/`)
-- `main.py`: FastAPI app factory (`create_app`), lifespan management, CORS middleware, and router mounting.
-- `core/config.py`: `Settings` via `pydantic-settings`, loading `backend/.env` with safe defaults.
-- `core/logging.py`: Centralized stdout logger with `SecretRedactionFilter` to mask API keys.
-- `core/exceptions.py`: Global handlers for `AppException`, `HTTPException`, `RequestValidationError`, and unhandled exceptions.
-- `core/database.py`: SQLite initialization (`init_db`) and health check (`check_db_health`).
-- `services/gemini_service.py`: `GeminiService` wrapping `google-genai` for configuration reporting (`get_status`) and explicit connectivity testing (`test_connection`).
-- `api/v1/health.py`: `GET /api/v1/health`.
-- `api/v1/system.py`: `GET /api/v1/system/info`, `GET /api/v1/system/ai-status`, `POST /api/v1/system/ai-test`.
+## SQLAlchemy 2.0 & Session Lifecycle
+- **Engine (`create_db_engine`)**: Configured for `sqlite:///D:/FIXMATE-AI/backend/fixmate.db` with `check_same_thread=False`, `timeout=15.0`, and `PRAGMA foreign_keys=ON` enforced on every connection.
+- **Session Factory (`create_session_factory`)**: `sessionmaker(autoflush=False, autocommit=False, expire_on_commit=False)`.
+- **FastAPI Dependency (`get_db`)**: Yields one `Session` per HTTP request, rolls back on unhandled exceptions, and closes the session in `finally`.
 
-## Frontend Structure (`frontend/src/`)
-- `api/client.ts`: Typed fetch client using `VITE_API_BASE_URL` (defaulting to `http://localhost:8001/api/v1`).
-- `types/api.ts`: TypeScript interfaces matching backend Pydantic schemas.
-- `components/`: `Sidebar`, `TopBar`, `DashboardView`, `SettingsView`, `ComingSoonView`.
-- `App.tsx`: Top-level state management for health, system info, AI status, AI test execution, and navigation.
+## Domain Model Relationships
+- `Project` `1 -> N` `ProjectFile` (unique `(project_id, relative_path)`, cascade delete)
+- `Project` `1 -> N` `CodeAnalysis` (cascade delete)
+- `CodeAnalysis` `1 -> N` `BugFinding` (cascade delete; optional `SET NULL` link to `ProjectFile`)
+- `BugFinding` `1 -> N` `Repair` (cascade delete)
+- `Repair` `1 -> N` `RepairHistory` (cascade delete, automatic audit entries on creation and status changes)
+- `SystemMetadata` (key-value table preserving Phase 1 `schema_version`)

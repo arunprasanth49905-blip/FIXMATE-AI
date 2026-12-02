@@ -13,7 +13,9 @@ import {
 import type {
   AIStatusResponse,
   AITestResponse,
+  DashboardOverviewResponse,
   HealthResponse,
+  ProjectRead,
   SystemInfoResponse,
 } from '../types/api';
 
@@ -23,12 +25,15 @@ interface DashboardViewProps {
   health: HealthResponse | null;
   systemInfo: SystemInfoResponse | null;
   aiStatus: AIStatusResponse | null;
+  overview: DashboardOverviewResponse | null;
+  projects: ProjectRead[];
   aiTestResult: AITestResponse | null;
   aiTestError: string | null;
   isTestingAI: boolean;
   onRetry: () => void;
   onTestGemini: () => void;
   onNewAnalysis: () => void;
+  onManageProjects: () => void;
 }
 
 export function DashboardView({
@@ -37,12 +42,15 @@ export function DashboardView({
   health,
   systemInfo,
   aiStatus,
+  overview,
+  projects,
   aiTestResult,
   aiTestError,
   isTestingAI,
   onRetry,
   onTestGemini,
   onNewAnalysis,
+  onManageProjects,
 }: DashboardViewProps) {
   if (loading && !health && !error) {
     return (
@@ -229,7 +237,7 @@ export function DashboardView({
       </div>
 
       <div className="grid-2">
-        {/* Project Overview Empty State */}
+        {/* Project Overview */}
         <section className="card">
           <div className="card-header">
             <div className="card-title-group">
@@ -239,25 +247,46 @@ export function DashboardView({
               </h2>
               <p className="card-subtitle">Connected repositories and workspaces</p>
             </div>
-            <span className="badge-soon">Phase 2</span>
-          </div>
-
-          <div className="empty-state">
-            <div className="empty-icon">
-              <FolderGit2 size={20} />
-            </div>
-            <h3 className="empty-title">No Projects Registered</h3>
-            <p className="empty-desc">
-              Project ingestion and repository indexing will be enabled in Phase 2. Start a new
-              analysis preview to view upcoming workflow capabilities.
-            </p>
-            <button type="button" className="btn btn-secondary" onClick={onNewAnalysis}>
-              New Analysis
+            <button type="button" className="btn btn-secondary" onClick={onManageProjects}>
+              Manage Projects
             </button>
           </div>
+
+          {projects.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-icon">
+                <FolderGit2 size={20} />
+              </div>
+              <h3 className="empty-title">No Projects Registered</h3>
+              <p className="empty-desc">
+                Register a project in the Projects tab to track files, analyses, and repairs in
+                SQLite.
+              </p>
+              <button type="button" className="btn btn-secondary" onClick={onManageProjects}>
+                Register Project
+              </button>
+            </div>
+          ) : (
+            <div className="kv-list">
+              <div className="kv-item">
+                <span className="kv-label">Registered Projects</span>
+                <span className="kv-value">{overview?.total_projects ?? projects.length}</span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-label">Open Findings</span>
+                <span className="kv-value">{overview?.total_open_findings ?? 0}</span>
+              </div>
+              {projects.slice(0, 2).map((p) => (
+                <div key={p.id} className="kv-item">
+                  <span className="kv-label">{p.language || 'Project'}</span>
+                  <span className="kv-value">{p.name}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
-        {/* Recent Activity Empty State */}
+        {/* Recent Activity */}
         <section className="card">
           <div className="card-header">
             <div className="card-title-group">
@@ -267,19 +296,41 @@ export function DashboardView({
               </h2>
               <p className="card-subtitle">Bug detection scans and autonomous repair logs</p>
             </div>
-            <span className="badge-soon">Phase 2</span>
+            <span className="badge-soon">
+              {overview ? `${overview.total_analyses} Analyses` : 'Phase 2'}
+            </span>
           </div>
 
-          <div className="empty-state">
-            <div className="empty-icon">
-              <Activity size={20} />
+          {!overview || overview.recent_analyses.length === 0 ? (
+            <div className="empty-state">
+              <div className="empty-icon">
+                <Activity size={20} />
+              </div>
+              <h3 className="empty-title">No Analysis Activity Yet</h3>
+              <p className="empty-desc">
+                Scan history, detected defects, and generated patches will appear here once
+                analyses are recorded.
+              </p>
+              <button type="button" className="btn btn-secondary" onClick={onNewAnalysis}>
+                New Analysis
+              </button>
             </div>
-            <h3 className="empty-title">No Analysis Activity Yet</h3>
-            <p className="empty-desc">
-              Scan history, detected defects, and generated patches will appear here once Phase 2
-              analysis pipelines are active.
-            </p>
-          </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {overview.recent_analyses.map((analysis) => (
+                <div
+                  key={analysis.id}
+                  className="kv-item"
+                  style={{ flexDirection: 'row', justifyContent: 'space-between' }}
+                >
+                  <span className="kv-value">
+                    Analysis #{analysis.id} (Project #{analysis.project_id})
+                  </span>
+                  <span className="kv-label">{analysis.status}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </div>
     </>

@@ -6,7 +6,9 @@ import { ApiClientError, apiClient } from '../api/client';
 import type {
   AIStatusResponse,
   AITestResponse,
+  DashboardOverviewResponse,
   HealthResponse,
+  ProjectRead,
   SystemInfoResponse,
 } from '../types/api';
 
@@ -19,6 +21,11 @@ vi.mock('../api/client', async () => {
       getSystemInfo: vi.fn(),
       getAIStatus: vi.fn(),
       testAIConnection: vi.fn(),
+      getSystemOverview: vi.fn(),
+      listProjects: vi.fn(),
+      createProject: vi.fn(),
+      deleteProject: vi.fn(),
+      listAnalyses: vi.fn(),
     },
   };
 });
@@ -50,7 +57,7 @@ const mockSystemInfo: SystemInfoResponse = {
   capabilities: {
     bug_detection: 'coming_soon',
     autonomous_repair: 'coming_soon',
-    project_management: 'coming_soon',
+    project_management: 'available',
     gemini_diagnostics: 'available',
   },
 };
@@ -68,6 +75,14 @@ const mockAIUnconfigured: AIStatusResponse = {
   last_test_error_code: null,
 };
 
+const mockEmptyOverview: DashboardOverviewResponse = {
+  total_projects: 0,
+  total_analyses: 0,
+  total_open_findings: 0,
+  total_repairs: 0,
+  recent_analyses: [],
+};
+
 describe('FIXMATE AI Dashboard', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -77,6 +92,8 @@ describe('FIXMATE AI Dashboard', () => {
     vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
     vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
     vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([]);
 
     render(<App />);
 
@@ -100,6 +117,12 @@ describe('FIXMATE AI Dashboard', () => {
     vi.mocked(apiClient.getAIStatus).mockRejectedValueOnce(
       new ApiClientError('Backend unreachable', null, 'NETWORK_UNREACHABLE')
     );
+    vi.mocked(apiClient.getSystemOverview).mockRejectedValueOnce(
+      new ApiClientError('Backend unreachable', null, 'NETWORK_UNREACHABLE')
+    );
+    vi.mocked(apiClient.listProjects).mockRejectedValueOnce(
+      new ApiClientError('Backend unreachable', null, 'NETWORK_UNREACHABLE')
+    );
 
     render(<App />);
 
@@ -111,6 +134,8 @@ describe('FIXMATE AI Dashboard', () => {
     vi.mocked(apiClient.getHealth).mockResolvedValueOnce(mockHealth);
     vi.mocked(apiClient.getSystemInfo).mockResolvedValueOnce(mockSystemInfo);
     vi.mocked(apiClient.getAIStatus).mockResolvedValueOnce(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValueOnce(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValueOnce([]);
 
     await userEvent.click(screen.getByRole('button', { name: /retry/i }));
 
@@ -141,6 +166,8 @@ describe('FIXMATE AI Dashboard', () => {
     vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
     vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
     vi.mocked(apiClient.getAIStatus).mockResolvedValue(configuredStatus);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([]);
     vi.mocked(apiClient.testAIConnection).mockResolvedValue(testSuccess);
 
     render(<App />);
@@ -157,10 +184,51 @@ describe('FIXMATE AI Dashboard', () => {
     expect(apiClient.testAIConnection).toHaveBeenCalledTimes(1);
   });
 
+  it('navigates to Projects and registers a new project via API', async () => {
+    const createdProject: ProjectRead = {
+      id: 1,
+      name: 'demo-repo',
+      root_path: 'D:/repos/demo-repo',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      created_at: '2026-12-02T12:00:00Z',
+      updated_at: '2026-12-02T12:00:00Z',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([]);
+    vi.mocked(apiClient.createProject).mockResolvedValue(createdProject);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.type(screen.getByLabelText(/project name/i), 'demo-repo');
+    await userEvent.type(screen.getByLabelText(/root path/i), 'D:/repos/demo-repo');
+
+    vi.mocked(apiClient.listProjects).mockResolvedValue([createdProject]);
+    await userEvent.click(screen.getByRole('button', { name: /register project/i }));
+
+    await waitFor(() => {
+      expect(apiClient.createProject).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('demo-repo')).toBeInTheDocument();
+    });
+  });
+
   it('navigates to Coming Soon modules without fabricated data', async () => {
     vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
     vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
     vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([]);
 
     render(<App />);
 

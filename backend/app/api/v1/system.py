@@ -3,14 +3,18 @@
 import platform
 import sys
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy.orm import Session
 
+from app.db.session import get_db
+from app.schemas.domain import DashboardOverviewResponse
 from app.schemas.system import (
     AIStatusResponse,
     AITestResponse,
     SystemCapabilities,
     SystemInfoResponse,
 )
+from app.services.domain_service import DomainService
 
 router = APIRouter(prefix="/system", tags=["System"])
 
@@ -43,3 +47,13 @@ async def test_ai_connection(request: Request) -> AITestResponse:
     """Explicitly test live connectivity to the configured Gemini model."""
     gemini_service = request.app.state.gemini_service
     return await gemini_service.test_connection()
+
+
+@router.get(
+    "/overview",
+    response_model=DashboardOverviewResponse,
+    summary="Get real database overview counts",
+)
+async def get_system_overview(db: Session = Depends(get_db)) -> DashboardOverviewResponse:
+    """Return real counts of projects, analyses, open findings, and repairs from SQLite."""
+    return DomainService.get_dashboard_overview(db)

@@ -1,7 +1,11 @@
 import type {
   AIStatusResponse,
   AITestResponse,
+  CodeAnalysisRead,
+  DashboardOverviewResponse,
   HealthResponse,
+  ProjectCreate,
+  ProjectRead,
   SystemInfoResponse,
 } from '../types/api';
 
@@ -48,6 +52,10 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     );
   }
 
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
   let payload: unknown = null;
   try {
     payload = await response.json();
@@ -82,4 +90,18 @@ export const apiClient = {
   getAIStatus: (): Promise<AIStatusResponse> => requestJson<AIStatusResponse>('/system/ai-status'),
   testAIConnection: (): Promise<AITestResponse> =>
     requestJson<AITestResponse>('/system/ai-test', { method: 'POST' }),
+  getSystemOverview: (): Promise<DashboardOverviewResponse> =>
+    requestJson<DashboardOverviewResponse>('/system/overview'),
+  listProjects: (): Promise<ProjectRead[]> => requestJson<ProjectRead[]>('/projects'),
+  createProject: (payload: ProjectCreate): Promise<ProjectRead> =>
+    requestJson<ProjectRead>('/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (projectId: number): Promise<void> =>
+    requestJson<void>(`/projects/${projectId}`, { method: 'DELETE' }),
+  listAnalyses: (projectId?: number): Promise<CodeAnalysisRead[]> =>
+    requestJson<CodeAnalysisRead[]>(
+      projectId !== undefined ? `/analyses?project_id=${projectId}` : '/analyses'
+    ),
 };

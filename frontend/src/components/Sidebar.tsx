@@ -16,7 +16,7 @@ import type { NavItem, NavSectionId } from '../types/api';
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', phase: 1 },
-  { id: 'projects', label: 'Projects', phase: 2 },
+  { id: 'projects', label: 'Projects', phase: 1 },
   { id: 'code-analysis', label: 'Code Analysis', phase: 2 },
   { id: 'bug-detection', label: 'Bug Detection', phase: 2 },
   { id: 'code-repairs', label: 'Code Repairs', phase: 2 },
@@ -100,7 +100,7 @@ export function Sidebar({ activeSection, onSelectSection, isOpen, onClose }: Sid
         <div className="sidebar-footer">
           <div className="phase-pill">
             <Activity size={13} />
-            <span>Phase 1: Foundation</span>
+            <span>Phase 2: Database &amp; API</span>
           </div>
         </div>
       </aside>

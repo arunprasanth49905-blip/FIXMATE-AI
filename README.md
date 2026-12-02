@@ -1,31 +1,22 @@
 # FIXMATE AI
 
-**AI-Based Software Bug Detection and Autonomous Code Repair — Phase 1 (Foundation)**
+**AI-Based Software Bug Detection and Autonomous Code Repair — Phase 1 & Phase 2**
 
-FIXMATE AI is a modular developer platform built with a FastAPI backend, SQLite persistence foundation, Google Gemini (`google-genai` SDK) integration, and a React 19 + TypeScript + Vite developer dashboard.
+FIXMATE AI is a modular developer platform built with FastAPI, SQLAlchemy 2.0, Alembic, SQLite, Google Gemini (`google-genai` SDK), and a React 19 + TypeScript + Vite developer dashboard.
 
-## Phase 1 Implemented Features
+## Implemented Capabilities
 
-- **FastAPI Backend (`backend/`)**:
-  - Pydantic Settings configuration (`backend/app/core/config.py`)
-  - Centralized logging with secret redaction (`backend/app/core/logging.py`)
-  - Structured exception handling (`backend/app/core/exceptions.py`)
-  - SQLite initialization and health checks (`backend/app/core/database.py`)
-  - CORS restricted to `http://localhost:5173`
-  - Versioned API endpoints (`/api/v1/health`, `/api/v1/system/info`, `/api/v1/system/ai-status`, `/api/v1/system/ai-test`)
-- **Google Gemini Service (`backend/app/services/gemini_service.py`)**:
-  - Uses the official `google-genai` SDK
-  - Server-side `GEMINI_API_KEY` only (never exposed in responses or logs)
-  - Configurable `GEMINI_MODEL`
-  - Graceful startup without an API key
-  - On-demand connectivity testing with structured error classification
-- **Developer Dashboard (`frontend/`)**:
-  - Light-themed React 19 + TypeScript + Vite dashboard
-  - Live backend connectivity indicator, system info, and SQLite status
-  - Gemini status display and interactive connectivity test button
-  - Honest empty states for Phase 2 modules (Projects, Code Analysis, Bug Detection, Code Repairs, Analytics, History)
-  - Loading, error, and retry states
+### Phase 1 (Foundation)
+- Modular FastAPI backend (`backend/`) with Pydantic Settings, secret-redacting logging, structured exception handling, and CORS restricted to `http://localhost:5173`
+- Google Gemini integration (`backend/app/services/gemini_service.py`) with server-side `GEMINI_API_KEY` and on-demand connectivity testing
+- Light-themed React 19 + TypeScript + Vite developer dashboard (`frontend/`)
+
+### Phase 2 (Database Architecture, Domain Models & API Integration)
+- **SQLAlchemy 2.0 & Alembic (`backend/app/db/`, `backend/alembic/`)**: Typed ORM engine, `sessionmaker`, per-request `get_db` dependency, `PRAGMA foreign_keys=ON`, and non-destructive Alembic migrations on canonical `backend/fixmate.db`
+- **Domain Models (`backend/app/models/`)**: `SystemMetadata`, `Project`, `ProjectFile`, `CodeAnalysis`, `BugFinding`, `Repair`, `RepairHistory`
+- **Database-Backed APIs (`backend/app/api/v1/`)**: Full CRUD and relational endpoints for `/api/v1/projects`, `/api/v1/analyses`, `/api/v1/findings`, `/api/v1/repairs`, and `/api/v1/system/overview`
+- **Frontend Integration**: Live Projects management view (`ProjectsView.tsx`) and real database overview counts on the Dashboard
 
 ## Quick Start
 
-See [documentation/SETUP_GUIDE.md](documentation/SETUP_GUIDE.md) for full setup, run, and testing instructions.
+See [documentation/SETUP_GUIDE.md](documentation/SETUP_GUIDE.md) for setup, Alembic migrations, SQLite backup/recovery, and test commands.

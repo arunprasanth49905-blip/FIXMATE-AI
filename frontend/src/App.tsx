@@ -2,14 +2,18 @@ import { useCallback, useEffect, useState } from 'react';
 import { ApiClientError, apiClient } from './api/client';
 import { ComingSoonView } from './components/ComingSoonView';
 import { DashboardView } from './components/DashboardView';
+import { ProjectsView } from './components/ProjectsView';
 import { SettingsView } from './components/SettingsView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import type {
   AIStatusResponse,
   AITestResponse,
+  DashboardOverviewResponse,
   HealthResponse,
   NavSectionId,
+  ProjectCreate,
+  ProjectRead,
   SystemInfoResponse,
 } from './types/api';
 
@@ -38,6 +42,8 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfoResponse | null>(null);
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+  const [overview, setOverview] = useState<DashboardOverviewResponse | null>(null);
+  const [projects, setProjects] = useState<ProjectRead[]>([]);
 
   const [isTestingAI, setIsTestingAI] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
@@ -47,14 +53,18 @@ export function App() {
     setLoading(true);
     setError(null);
     try {
-      const [healthRes, infoRes, aiStatusRes] = await Promise.all([
+      const [healthRes, infoRes, aiStatusRes, overviewRes, projectsRes] = await Promise.all([
         apiClient.getHealth(),
         apiClient.getSystemInfo(),
         apiClient.getAIStatus(),
+        apiClient.getSystemOverview(),
+        apiClient.listProjects(),
       ]);
       setHealth(healthRes);
       setSystemInfo(infoRes);
       setAiStatus(aiStatusRes);
+      setOverview(overviewRes);
+      setProjects(projectsRes);
     } catch (err) {
       const message =
         err instanceof ApiClientError
@@ -64,6 +74,8 @@ export function App() {
       setHealth(null);
       setSystemInfo(null);
       setAiStatus(null);
+      setOverview(null);
+      setProjects([]);
     } finally {
       setLoading(false);
     }
@@ -88,6 +100,16 @@ export function App() {
     } finally {
       setIsTestingAI(false);
     }
+  };
+
+  const handleCreateProject = async (payload: ProjectCreate) => {
+    await apiClient.createProject(payload);
+    await loadDashboardData();
+  };
+
+  const handleDeleteProject = async (projectId: number) => {
+    await apiClient.deleteProject(projectId);
+    await loadDashboardData();
   };
 
   const backendStatus: 'loading' | 'connected' | 'degraded' | 'error' = loading && !health && !error
@@ -127,12 +149,26 @@ export function App() {
               health={health}
               systemInfo={systemInfo}
               aiStatus={aiStatus}
+              overview={overview}
+              projects={projects}
               aiTestResult={aiTestResult}
               aiTestError={aiTestError}
               isTestingAI={isTestingAI}
               onRetry={() => void loadDashboardData()}
               onTestGemini={() => void handleTestGemini()}
               onNewAnalysis={() => setShowNewAnalysisModal(true)}
+              onManageProjects={() => setActiveSection('projects')}
+            />
+          )}
+
+          {activeSection === 'projects' && (
+            <ProjectsView
+              projects={projects}
+              loading={loading}
+              error={error}
+              onCreateProject={handleCreateProject}
+              onDeleteProject={handleDeleteProject}
+              onRetry={() => void loadDashboardData()}
             />
           )}
 
@@ -140,7 +176,9 @@ export function App() {
             <SettingsView systemInfo={systemInfo} aiStatus={aiStatus} />
           )}
 
-          {activeSection !== 'dashboard' && activeSection !== 'settings' && (
+          {activeSection !== 'dashboard' &&
+            activeSection !== 'projects' &&
+            activeSection !== 'settings' && (
             <ComingSoonView
               moduleName={activeNav.label}
               description={

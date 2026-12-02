@@ -39,6 +39,7 @@ htmlcov/
 *.sqlite
 *.sqlite3
 *.db-journal
+backups/
 
 # Node / Frontend
 node_modules/
