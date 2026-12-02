@@ -7,8 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 ProjectStatus = Literal["active", "archived"]
-AnalysisStatus = Literal["pending", "running", "completed", "failed"]
-BugSeverity = Literal["critical", "high", "medium", "low"]
+AnalysisStatus = Literal["pending", "running", "completed", "partial", "failed"]
+BugSeverity = Literal["critical", "high", "medium", "low", "informational"]
 BugStatus = Literal["open", "acknowledged", "repaired", "dismissed"]
 RepairStatus = Literal["proposed", "approved", "applied", "rejected", "reverted"]
 
@@ -56,11 +56,32 @@ class ProjectFileRead(BaseModel):
     id: int
     project_id: int
     relative_path: str
+    file_name: Optional[str] = None
+    extension: Optional[str] = None
     language: Optional[str]
     size_bytes: int
     sha256_hash: Optional[str]
+    last_modified_at: Optional[datetime] = None
+    indexed_at: Optional[datetime] = None
+    status: str = "active"
     last_analyzed_at: Optional[datetime]
     created_at: datetime
+
+
+class FileScanResponse(BaseModel):
+    project_id: int
+    status: Literal["completed", "partial"]
+    total_discovered: int = Field(ge=0)
+    indexed_files: int = Field(ge=0)
+    newly_added: int = Field(ge=0)
+    updated_files: int = Field(ge=0)
+    unchanged_files: int = Field(ge=0)
+    removed_files: int = Field(ge=0)
+    excluded_files: int = Field(ge=0)
+    failed_files: int = Field(ge=0)
+    scan_duration_ms: float = Field(ge=0)
+    supported_languages: list[str]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class CodeAnalysisCreate(BaseModel):
@@ -83,6 +104,8 @@ class CodeAnalysisRead(BaseModel):
     project_id: int
     status: str
     trigger_source: str
+    gemini_status: str = "not_requested"
+    error_message: Optional[str] = None
     summary: Optional[str]
     total_files_scanned: int
     total_findings: int
@@ -91,14 +114,23 @@ class CodeAnalysisRead(BaseModel):
     created_at: datetime
 
 
+class AnalyzeProjectRequest(BaseModel):
+    use_gemini: bool = True
+    file_ids: Optional[list[int]] = None
+
+
 class BugFindingCreate(BaseModel):
     project_file_id: Optional[int] = Field(default=None, gt=0)
     title: str = Field(min_length=1, max_length=255)
     description: str = Field(min_length=1, max_length=8000)
     severity: BugSeverity = "medium"
     category: str = Field(default="general", min_length=1, max_length=64)
+    rule_id: Optional[str] = Field(default=None, max_length=64)
+    detection_source: str = Field(default="Static Analysis", max_length=32)
+    suggested_resolution: Optional[str] = Field(default=None, max_length=4000)
     line_start: Optional[int] = Field(default=None, ge=1)
     line_end: Optional[int] = Field(default=None, ge=1)
+    column_number: Optional[int] = Field(default=None, ge=1)
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
@@ -113,13 +145,20 @@ class BugFindingRead(BaseModel):
 
     id: int
     analysis_id: int
+    project_id: Optional[int] = None
     project_file_id: Optional[int]
+    relative_path: Optional[str] = None
+    language: Optional[str] = None
     title: str
     description: str
     severity: str
     category: str
+    rule_id: Optional[str] = None
+    detection_source: str = "Static Analysis"
+    suggested_resolution: Optional[str] = None
     line_start: Optional[int]
     line_end: Optional[int]
+    column_number: Optional[int] = None
     status: str
     confidence: Optional[float]
     created_at: datetime

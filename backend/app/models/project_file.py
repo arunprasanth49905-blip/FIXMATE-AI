@@ -31,9 +31,18 @@ class ProjectFile(Base):
         ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
     )
     relative_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    file_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    extension: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     language: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     sha256_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    last_modified_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    indexed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     last_analyzed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

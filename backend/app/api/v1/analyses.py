@@ -67,7 +67,7 @@ async def create_finding(
 ) -> BugFindingRead:
     """Record a bug finding under a code analysis."""
     finding = DomainService.create_finding(db, analysis_id, payload)
-    return BugFindingRead.model_validate(finding)
+    return DomainService.serialize_finding(finding)
 
 
 @router.get("/{analysis_id}/findings", response_model=list[BugFindingRead])
@@ -76,5 +76,6 @@ async def list_findings(
 ) -> list[BugFindingRead]:
     """List bug findings belonging to a code analysis."""
     return [
-        BugFindingRead.model_validate(f) for f in DomainService.list_findings(db, analysis_id)
+        DomainService.serialize_finding(f)
+        for f in DomainService.list_findings(db, analysis_id)
     ]

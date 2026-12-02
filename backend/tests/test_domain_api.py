@@ -1,15 +1,21 @@
 """API tests for Phase 2 database-backed Projects, Analyses, Findings, and Repairs."""
 
+from pathlib import Path
 from fastapi.testclient import TestClient
 
 
-def test_project_crud_and_constraints(client: TestClient) -> None:
+def test_project_crud_and_constraints(client: TestClient, workspace_dir: Path) -> None:
+    proj_dir = workspace_dir / "sample-api"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    other_dir = workspace_dir / "another-path"
+    other_dir.mkdir(parents=True, exist_ok=True)
+
     # Create
     create_resp = client.post(
         "/api/v1/projects",
         json={
             "name": "sample-api",
-            "root_path": "D:/repos/sample-api",
+            "root_path": str(proj_dir),
             "language": "Python",
             "description": "Test project",
         },
@@ -23,7 +29,7 @@ def test_project_crud_and_constraints(client: TestClient) -> None:
     # Duplicate name -> 409
     dup_resp = client.post(
         "/api/v1/projects",
-        json={"name": "sample-api", "root_path": "D:/repos/another-path"},
+        json={"name": "sample-api", "root_path": str(other_dir)},
     )
     assert dup_resp.status_code == 409
     assert dup_resp.json()["error"]["code"] == "CONFLICT"
@@ -61,10 +67,15 @@ def test_project_crud_and_constraints(client: TestClient) -> None:
     assert missing_resp.status_code == 404
 
 
-def test_analysis_finding_repair_workflow_and_overview(client: TestClient) -> None:
+def test_analysis_finding_repair_workflow_and_overview(
+    client: TestClient, workspace_dir: Path
+) -> None:
+    target_dir = workspace_dir / "repair-target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
     project = client.post(
         "/api/v1/projects",
-        json={"name": "repair-target", "root_path": "D:/repos/repair-target"},
+        json={"name": "repair-target", "root_path": str(target_dir)},
     ).json()
     project_id = project["id"]
 

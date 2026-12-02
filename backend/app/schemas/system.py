@@ -23,7 +23,7 @@ class HealthResponse(BaseModel):
 
 
 class SystemCapabilities(BaseModel):
-    bug_detection: Literal["coming_soon", "available"] = "coming_soon"
+    bug_detection: Literal["coming_soon", "available"] = "available"
     autonomous_repair: Literal["coming_soon", "available"] = "coming_soon"
     project_management: Literal["coming_soon", "available"] = "available"
     gemini_diagnostics: Literal["available"] = "available"

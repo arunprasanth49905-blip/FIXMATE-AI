@@ -1,5 +1,6 @@
 """Application configuration using Pydantic Settings."""
 
+import json
 from functools import lru_cache
 from pathlib import Path
 from typing import List
@@ -8,6 +9,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
+PROJECT_ROOT_DIR = BACKEND_DIR.parent
 
 
 class Settings(BaseSettings):
@@ -38,14 +40,55 @@ class Settings(BaseSettings):
     gemini_model: str = Field(default="gemini-2.5-flash")
     gemini_timeout_seconds: int = Field(default=15, ge=1, le=120)
 
+    # Phase 3: Workspace containment & analysis limits
+    allowed_workspace_roots: List[str] = Field(
+        default_factory=lambda: [str(PROJECT_ROOT_DIR / "workspaces")]
+    )
+    max_scan_files: int = Field(default=2000, ge=1, le=50000)
+    max_file_size_bytes: int = Field(default=512 * 1024, ge=1024, le=10 * 1024 * 1024)
+    max_analysis_total_bytes: int = Field(
+        default=4 * 1024 * 1024, ge=4096, le=50 * 1024 * 1024
+    )
+    gemini_max_prompt_chars: int = Field(default=24000, ge=1000, le=100000)
+    gemini_max_output_tokens: int = Field(default=2048, ge=128, le=8192)
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> List[str]:
         if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return [str(o).strip() for o in parsed if str(o).strip()]
+                except json.JSONDecodeError:
+                    pass
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         if isinstance(value, list):
             return [str(origin).strip() for origin in value if str(origin).strip()]
         return ["http://localhost:5173"]
+
+    @field_validator("allowed_workspace_roots", mode="before")
+    @classmethod
+    def parse_workspace_roots(cls, value: object) -> List[str]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return [str(p).strip() for p in parsed if str(p).strip()]
+                except json.JSONDecodeError:
+                    pass
+            return [p.strip() for p in value.split(",") if p.strip()]
+        if isinstance(value, list):
+            return [str(p).strip() for p in value if str(p).strip()]
+        return [str(PROJECT_ROOT_DIR / "workspaces")]
+
+    @property
+    def default_workspace_dir(self) -> Path:
+        return PROJECT_ROOT_DIR / "workspaces"
 
     @property
     def is_gemini_configured(self) -> bool:

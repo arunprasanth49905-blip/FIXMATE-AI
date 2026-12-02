@@ -56,6 +56,9 @@ pnpm-debug.log*
 logs/
 *.log
 
+# Default local workspaces
+workspaces/
+
 # IDE / OS
 .vscode/
 .idea/

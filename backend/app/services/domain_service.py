@@ -16,6 +16,7 @@ from app.models.repair import Repair
 from app.models.repair_history import RepairHistory
 from app.schemas.domain import (
     BugFindingCreate,
+    BugFindingRead,
     BugFindingUpdate,
     CodeAnalysisCreate,
     CodeAnalysisUpdate,
@@ -26,6 +27,7 @@ from app.schemas.domain import (
     RepairCreate,
     RepairUpdate,
 )
+from app.services.path_security import PathSecurityService
 
 
 def _commit_or_raise(db: Session, duplicate_message: str = "Record already exists.") -> None:
@@ -51,10 +53,19 @@ class DomainService:
     """Service methods encapsulating SQLAlchemy 2.0 CRUD and transaction logic."""
 
     @staticmethod
-    def create_project(db: Session, payload: ProjectCreate) -> Project:
+    def create_project(
+        db: Session,
+        payload: ProjectCreate,
+        path_security: Optional[PathSecurityService] = None,
+    ) -> Project:
+        root_path_value = payload.root_path.strip()
+        if path_security is not None:
+            canonical_root = path_security.validate_project_root(root_path_value)
+            root_path_value = str(canonical_root)
+
         project = Project(
             name=payload.name.strip(),
-            root_path=payload.root_path.strip(),
+            root_path=root_path_value,
             repository_url=payload.repository_url.strip() if payload.repository_url else None,
             language=payload.language.strip() if payload.language else None,
             description=payload.description,
@@ -108,12 +119,25 @@ class DomainService:
 
     @staticmethod
     def register_project_file(
-        db: Session, project_id: int, payload: ProjectFileCreate
+        db: Session,
+        project_id: int,
+        payload: ProjectFileCreate,
+        path_security: Optional[PathSecurityService] = None,
     ) -> ProjectFile:
         DomainService.get_project(db, project_id)
+        rel_path_value = payload.relative_path.strip()
+        if path_security is not None:
+            rel_path_value = path_security.validate_relative_path(rel_path_value)
+            if path_security.is_protected_file(rel_path_value):
+                raise AppException(
+                    message="Registering protected or sensitive files is forbidden.",
+                    code="PROTECTED_PATH_FORBIDDEN",
+                    status_code=403,
+                )
+
         project_file = ProjectFile(
             project_id=project_id,
-            relative_path=payload.relative_path.strip(),
+            relative_path=rel_path_value,
             language=payload.language.strip() if payload.language else None,
             size_bytes=payload.size_bytes,
             sha256_hash=payload.sha256_hash,
@@ -214,8 +238,12 @@ class DomainService:
             description=payload.description,
             severity=payload.severity,
             category=payload.category.strip(),
+            rule_id=payload.rule_id,
+            detection_source=payload.detection_source,
+            suggested_resolution=payload.suggested_resolution,
             line_start=payload.line_start,
             line_end=payload.line_end,
+            column_number=payload.column_number,
             confidence=payload.confidence,
         )
         db.add(finding)
@@ -225,11 +253,48 @@ class DomainService:
         return finding
 
     @staticmethod
+    def serialize_finding(finding: BugFinding) -> BugFindingRead:
+        analysis = finding.analysis
+        pf = finding.project_file
+        return BugFindingRead(
+            id=finding.id,
+            analysis_id=finding.analysis_id,
+            project_id=analysis.project_id if analysis else None,
+            project_file_id=finding.project_file_id,
+            relative_path=pf.relative_path if pf else None,
+            language=pf.language if pf else None,
+            title=finding.title,
+            description=finding.description,
+            severity=finding.severity,
+            category=finding.category,
+            rule_id=finding.rule_id,
+            detection_source=finding.detection_source,
+            suggested_resolution=finding.suggested_resolution,
+            line_start=finding.line_start,
+            line_end=finding.line_end,
+            column_number=finding.column_number,
+            status=finding.status,
+            confidence=finding.confidence,
+            created_at=finding.created_at,
+        )
+
+    @staticmethod
     def list_findings(db: Session, analysis_id: int) -> list[BugFinding]:
         DomainService.get_analysis(db, analysis_id)
         stmt = (
             select(BugFinding)
             .where(BugFinding.analysis_id == analysis_id)
+            .order_by(BugFinding.id.desc())
+        )
+        return list(db.scalars(stmt).all())
+
+    @staticmethod
+    def list_project_findings(db: Session, project_id: int) -> list[BugFinding]:
+        DomainService.get_project(db, project_id)
+        stmt = (
+            select(BugFinding)
+            .join(CodeAnalysis, BugFinding.analysis_id == CodeAnalysis.id)
+            .where(CodeAnalysis.project_id == project_id)
             .order_by(BugFinding.id.desc())
         )
         return list(db.scalars(stmt).all())

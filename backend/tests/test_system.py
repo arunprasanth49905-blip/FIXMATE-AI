@@ -13,7 +13,7 @@ def test_system_info_endpoint(client: TestClient) -> None:
     assert data["database_engine"] == "sqlite"
     assert data["cors_origins"] == ["http://localhost:5173"]
     assert data["capabilities"]["gemini_diagnostics"] == "available"
-    assert data["capabilities"]["bug_detection"] == "coming_soon"
+    assert data["capabilities"]["bug_detection"] == "available"
     assert data["capabilities"]["autonomous_repair"] == "coming_soon"
 
 

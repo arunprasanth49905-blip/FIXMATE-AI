@@ -38,8 +38,14 @@ class BugFinding(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False)
     severity: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
     category: Mapped[str] = mapped_column(String(64), nullable=False, default="general")
+    rule_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    detection_source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="Static Analysis"
+    )
+    suggested_resolution: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     line_start: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     line_end: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    column_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
     confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

@@ -1,10 +1,14 @@
 import type {
   AIStatusResponse,
   AITestResponse,
+  AnalyzeProjectRequest,
+  BugFindingRead,
   CodeAnalysisRead,
   DashboardOverviewResponse,
+  FileScanResponse,
   HealthResponse,
   ProjectCreate,
+  ProjectFileRead,
   ProjectRead,
   SystemInfoResponse,
 } from '../types/api';
@@ -104,4 +108,20 @@ export const apiClient = {
     requestJson<CodeAnalysisRead[]>(
       projectId !== undefined ? `/analyses?project_id=${projectId}` : '/analyses'
     ),
+  listProjectFiles: (projectId: number): Promise<ProjectFileRead[]> =>
+    requestJson<ProjectFileRead[]>(`/projects/${projectId}/files`),
+  scanProjectFiles: (projectId: number): Promise<FileScanResponse> =>
+    requestJson<FileScanResponse>(`/projects/${projectId}/scan-files`, { method: 'POST' }),
+  analyzeProject: (
+    projectId: number,
+    payload: AnalyzeProjectRequest = { use_gemini: true }
+  ): Promise<CodeAnalysisRead> =>
+    requestJson<CodeAnalysisRead>(`/projects/${projectId}/analyze`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listAnalysisFindings: (analysisId: number): Promise<BugFindingRead[]> =>
+    requestJson<BugFindingRead[]>(`/analyses/${analysisId}/findings`),
+  listProjectFindings: (projectId: number): Promise<BugFindingRead[]> =>
+    requestJson<BugFindingRead[]>(`/projects/${projectId}/findings`),
 };

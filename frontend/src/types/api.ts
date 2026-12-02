@@ -109,11 +109,72 @@ export interface CodeAnalysisRead {
   project_id: number;
   status: string;
   trigger_source: string;
+  gemini_status: string;
+  error_message: string | null;
   summary: string | null;
   total_files_scanned: number;
   total_findings: number;
   started_at: string | null;
   completed_at: string | null;
+  created_at: string;
+}
+
+export interface ProjectFileRead {
+  id: number;
+  project_id: number;
+  relative_path: string;
+  file_name: string | null;
+  extension: string | null;
+  language: string | null;
+  size_bytes: number;
+  sha256_hash: string | null;
+  last_modified_at: string | null;
+  indexed_at: string | null;
+  status: string;
+  last_analyzed_at: string | null;
+  created_at: string;
+}
+
+export interface FileScanResponse {
+  project_id: number;
+  status: 'completed' | 'partial';
+  total_discovered: number;
+  indexed_files: number;
+  newly_added: number;
+  updated_files: number;
+  unchanged_files: number;
+  removed_files: number;
+  excluded_files: number;
+  failed_files: number;
+  scan_duration_ms: number;
+  supported_languages: string[];
+  warnings: string[];
+}
+
+export interface AnalyzeProjectRequest {
+  use_gemini: boolean;
+  file_ids?: number[] | null;
+}
+
+export interface BugFindingRead {
+  id: number;
+  analysis_id: number;
+  project_id: number | null;
+  project_file_id: number | null;
+  relative_path: string | null;
+  language: string | null;
+  title: string;
+  description: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'informational' | string;
+  category: string;
+  rule_id: string | null;
+  detection_source: string;
+  suggested_resolution: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  column_number: number | null;
+  status: string;
+  confidence: number | null;
   created_at: string;
 }
 

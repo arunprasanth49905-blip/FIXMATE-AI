@@ -32,6 +32,10 @@ class CodeAnalysis(Base):
     )
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     trigger_source: Mapped[str] = mapped_column(String(64), nullable=False, default="manual")
+    gemini_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="not_requested"
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     total_files_scanned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_findings: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

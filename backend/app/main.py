@@ -13,6 +13,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import get_logger, setup_logging
 from app.db.session import create_db_engine, create_session_factory, init_db
 from app.services.gemini_service import GeminiService
+from app.services.path_security import PathSecurityService
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -24,9 +25,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     engine = create_db_engine(resolved_settings.sqlite_path, echo=resolved_settings.debug)
     session_factory = create_session_factory(engine)
+    path_security = PathSecurityService(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(_app_instance: FastAPI) -> AsyncIterator[None]:
+        path_security.ensure_default_workspace()
         init_db(engine, session_factory)
         logger.info(
             "%s v%s (%s) started | Gemini configured=%s | model=%s",
@@ -55,6 +58,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     application.state.db_engine = engine
     application.state.session_factory = session_factory
     application.state.gemini_service = GeminiService(resolved_settings)
+    application.state.path_security = path_security
 
     application.add_middleware(
         CORSMiddleware,

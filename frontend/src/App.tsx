@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiClientError, apiClient } from './api/client';
+import { BugDetectionView } from './components/BugDetectionView';
+import { CodeAnalysisView } from './components/CodeAnalysisView';
 import { ComingSoonView } from './components/ComingSoonView';
 import { DashboardView } from './components/DashboardView';
 import { ProjectsView } from './components/ProjectsView';
@@ -35,7 +37,8 @@ const COMING_SOON_DESCRIPTIONS: Record<string, string> = {
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSectionId>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [showNewAnalysisModal, setShowNewAnalysisModal] = useState(false);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const [selectedAnalysisId, setSelectedAnalysisId] = useState<number | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -136,7 +139,7 @@ export function App() {
           title={activeNav.label}
           backendStatus={backendStatus}
           onRefresh={() => void loadDashboardData()}
-          onNewAnalysis={() => setShowNewAnalysisModal(true)}
+          onNewAnalysis={() => setActiveSection('code-analysis')}
           onOpenMenu={() => setMobileMenuOpen(true)}
           isRefreshing={loading}
         />
@@ -156,7 +159,7 @@ export function App() {
               isTestingAI={isTestingAI}
               onRetry={() => void loadDashboardData()}
               onTestGemini={() => void handleTestGemini()}
-              onNewAnalysis={() => setShowNewAnalysisModal(true)}
+              onNewAnalysis={() => setActiveSection('code-analysis')}
               onManageProjects={() => setActiveSection('projects')}
             />
           )}
@@ -172,12 +175,39 @@ export function App() {
             />
           )}
 
+          {activeSection === 'code-analysis' && (
+            <CodeAnalysisView
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              onSelectProject={setSelectedProjectId}
+              onGoToProjects={() => setActiveSection('projects')}
+              onViewFindings={(projectId, analysisId) => {
+                setSelectedProjectId(projectId);
+                setSelectedAnalysisId(analysisId);
+                setActiveSection('bug-detection');
+              }}
+              onAnalysisCompleted={() => void loadDashboardData()}
+            />
+          )}
+
+          {activeSection === 'bug-detection' && (
+            <BugDetectionView
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              selectedAnalysisId={selectedAnalysisId}
+              onSelectProject={setSelectedProjectId}
+              onClearAnalysisFilter={() => setSelectedAnalysisId(null)}
+            />
+          )}
+
           {activeSection === 'settings' && (
             <SettingsView systemInfo={systemInfo} aiStatus={aiStatus} />
           )}
 
           {activeSection !== 'dashboard' &&
             activeSection !== 'projects' &&
+            activeSection !== 'code-analysis' &&
+            activeSection !== 'bug-detection' &&
             activeSection !== 'settings' && (
             <ComingSoonView
               moduleName={activeNav.label}
@@ -190,36 +220,6 @@ export function App() {
           )}
         </main>
       </div>
-
-      {showNewAnalysisModal && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="new-analysis-title"
-        >
-          <div className="modal-card">
-            <span className="phase-pill">Phase 2 — Coming Soon</span>
-            <h2 id="new-analysis-title" className="empty-title">
-              New Code Analysis
-            </h2>
-            <p className="empty-desc" style={{ textAlign: 'left', maxWidth: 'none' }}>
-              Autonomous bug detection and code repair workflows are not yet enabled in Phase 1.
-              Phase 1 establishes the FastAPI backend, SQLite foundation, Gemini SDK diagnostics,
-              and developer dashboard.
-            </p>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setShowNewAnalysisModal(false)}
-              >
-                Got It
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
