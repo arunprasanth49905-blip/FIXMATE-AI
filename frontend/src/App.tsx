@@ -1,0 +1,189 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ApiClientError, apiClient } from './api/client';
+import { ComingSoonView } from './components/ComingSoonView';
+import { DashboardView } from './components/DashboardView';
+import { SettingsView } from './components/SettingsView';
+import { NAV_ITEMS, Sidebar } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import type {
+  AIStatusResponse,
+  AITestResponse,
+  HealthResponse,
+  NavSectionId,
+  SystemInfoResponse,
+} from './types/api';
+
+const COMING_SOON_DESCRIPTIONS: Record<string, string> = {
+  projects:
+    'Repository registration, local path indexing, and GitHub workspace syncing are scheduled for Phase 2.',
+  'code-analysis':
+    'AST parsing, static code analysis, and Gemini-assisted code understanding are scheduled for Phase 2.',
+  'bug-detection':
+    'Automated defect localization, severity scoring, and root-cause diagnostics are scheduled for Phase 2.',
+  'code-repairs':
+    'Autonomous patch generation, diff review, and test-verified code repair are scheduled for Phase 2.',
+  analytics:
+    'Real repair success rates, latency metrics, and defect trends will be computed from live runs in Phase 2.',
+  history:
+    'Audit logs of past scans, applied patches, and rollback checkpoints are scheduled for Phase 2.',
+};
+
+export function App() {
+  const [activeSection, setActiveSection] = useState<NavSectionId>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [showNewAnalysisModal, setShowNewAnalysisModal] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [systemInfo, setSystemInfo] = useState<SystemInfoResponse | null>(null);
+  const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+
+  const [isTestingAI, setIsTestingAI] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
+  const [aiTestError, setAiTestError] = useState<string | null>(null);
+
+  const loadDashboardData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [healthRes, infoRes, aiStatusRes] = await Promise.all([
+        apiClient.getHealth(),
+        apiClient.getSystemInfo(),
+        apiClient.getAIStatus(),
+      ]);
+      setHealth(healthRes);
+      setSystemInfo(infoRes);
+      setAiStatus(aiStatusRes);
+    } catch (err) {
+      const message =
+        err instanceof ApiClientError
+          ? err.message
+          : 'Failed to load system diagnostics from backend.';
+      setError(message);
+      setHealth(null);
+      setSystemInfo(null);
+      setAiStatus(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDashboardData();
+  }, [loadDashboardData]);
+
+  const handleTestGemini = async () => {
+    setIsTestingAI(true);
+    setAiTestError(null);
+    try {
+      const result = await apiClient.testAIConnection();
+      setAiTestResult(result);
+      const refreshedStatus = await apiClient.getAIStatus();
+      setAiStatus(refreshedStatus);
+    } catch (err) {
+      const message =
+        err instanceof ApiClientError ? err.message : 'Failed to execute Gemini connectivity test.';
+      setAiTestError(message);
+    } finally {
+      setIsTestingAI(false);
+    }
+  };
+
+  const backendStatus: 'loading' | 'connected' | 'degraded' | 'error' = loading && !health && !error
+    ? 'loading'
+    : error || !health
+      ? 'error'
+      : health.status === 'healthy'
+        ? 'connected'
+        : 'degraded';
+
+  const activeNav = NAV_ITEMS.find((item) => item.id === activeSection) ?? NAV_ITEMS[0];
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        isOpen={mobileMenuOpen}
+        onClose={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="main-wrapper">
+        <TopBar
+          title={activeNav.label}
+          backendStatus={backendStatus}
+          onRefresh={() => void loadDashboardData()}
+          onNewAnalysis={() => setShowNewAnalysisModal(true)}
+          onOpenMenu={() => setMobileMenuOpen(true)}
+          isRefreshing={loading}
+        />
+
+        <main className="content-area">
+          {activeSection === 'dashboard' && (
+            <DashboardView
+              loading={loading}
+              error={error}
+              health={health}
+              systemInfo={systemInfo}
+              aiStatus={aiStatus}
+              aiTestResult={aiTestResult}
+              aiTestError={aiTestError}
+              isTestingAI={isTestingAI}
+              onRetry={() => void loadDashboardData()}
+              onTestGemini={() => void handleTestGemini()}
+              onNewAnalysis={() => setShowNewAnalysisModal(true)}
+            />
+          )}
+
+          {activeSection === 'settings' && (
+            <SettingsView systemInfo={systemInfo} aiStatus={aiStatus} />
+          )}
+
+          {activeSection !== 'dashboard' && activeSection !== 'settings' && (
+            <ComingSoonView
+              moduleName={activeNav.label}
+              description={
+                COMING_SOON_DESCRIPTIONS[activeSection] ??
+                'This module is planned for a future phase.'
+              }
+              onReturnDashboard={() => setActiveSection('dashboard')}
+            />
+          )}
+        </main>
+      </div>
+
+      {showNewAnalysisModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-analysis-title"
+        >
+          <div className="modal-card">
+            <span className="phase-pill">Phase 2 — Coming Soon</span>
+            <h2 id="new-analysis-title" className="empty-title">
+              New Code Analysis
+            </h2>
+            <p className="empty-desc" style={{ textAlign: 'left', maxWidth: 'none' }}>
+              Autonomous bug detection and code repair workflows are not yet enabled in Phase 1.
+              Phase 1 establishes the FastAPI backend, SQLite foundation, Gemini SDK diagnostics,
+              and developer dashboard.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setShowNewAnalysisModal(false)}
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

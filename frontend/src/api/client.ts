@@ -1,0 +1,85 @@
+import type {
+  AIStatusResponse,
+  AITestResponse,
+  HealthResponse,
+  SystemInfoResponse,
+} from '../types/api';
+
+const DEFAULT_API_BASE_URL = 'http://localhost:8001/api/v1';
+
+export class ApiClientError extends Error {
+  public readonly status: number | null;
+  public readonly code: string;
+
+  constructor(message: string, status: number | null = null, code = 'API_ERROR') {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function getApiBaseUrl(): string {
+  const configured = import.meta.env.VITE_API_BASE_URL;
+  if (typeof configured === 'string' && configured.trim().length > 0) {
+    return configured.trim().replace(/\/+$/, '');
+  }
+  return DEFAULT_API_BASE_URL;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const url = `${getApiBaseUrl()}${path}`;
+  let response: Response;
+
+  try {
+    response = await fetch(url, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    throw new ApiClientError(
+      'Unable to reach the FIXMATE AI backend server. Ensure FastAPI is running on port 8001.',
+      null,
+      'NETWORK_UNREACHABLE'
+    );
+  }
+
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    if (!response.ok) {
+      throw new ApiClientError(
+        `Backend returned HTTP ${response.status} with an unreadable body.`,
+        response.status,
+        `HTTP_${response.status}`
+      );
+    }
+  }
+
+  if (!response.ok) {
+    const errorObj =
+      payload && typeof payload === 'object' && 'error' in payload
+        ? (payload as { error?: { message?: string; code?: string } }).error
+        : undefined;
+    throw new ApiClientError(
+      errorObj?.message || `Request failed with HTTP ${response.status}`,
+      response.status,
+      errorObj?.code || `HTTP_${response.status}`
+    );
+  }
+
+  return payload as T;
+}
+
+export const apiClient = {
+  getHealth: (): Promise<HealthResponse> => requestJson<HealthResponse>('/health'),
+  getSystemInfo: (): Promise<SystemInfoResponse> => requestJson<SystemInfoResponse>('/system/info'),
+  getAIStatus: (): Promise<AIStatusResponse> => requestJson<AIStatusResponse>('/system/ai-status'),
+  testAIConnection: (): Promise<AITestResponse> =>
+    requestJson<AITestResponse>('/system/ai-test', { method: 'POST' }),
+};
