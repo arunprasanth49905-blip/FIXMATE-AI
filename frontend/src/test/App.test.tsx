@@ -2,6 +2,27 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
+
+vi.mock('../components/monacoSetup', () => ({
+  ensureLocalMonacoConfigured: vi.fn(),
+}));
+
+vi.mock('@monaco-editor/react', () => ({
+  default: ({
+    value,
+    onChange,
+  }: {
+    value?: string;
+    onChange?: (val: string | undefined) => void;
+  }) => (
+    <textarea
+      data-testid="monaco-editor-input"
+      aria-label="Code editor"
+      value={value ?? ''}
+      onChange={(e) => onChange?.(e.target.value)}
+    />
+  ),
+}));
 import { ApiClientError, apiClient } from '../api/client';
 import type {
   AIStatusResponse,
@@ -35,6 +56,7 @@ vi.mock('../api/client', async () => {
       createManagedFile: vi.fn(),
       uploadManagedFiles: vi.fn(),
       readProjectFileContent: vi.fn(),
+      updateProjectFileContent: vi.fn(),
       deleteProjectFile: vi.fn(),
       scanProjectFiles: vi.fn(),
       analyzeProject: vi.fn(),
@@ -235,6 +257,15 @@ describe('FIXMATE AI Dashboard', () => {
     vi.mocked(apiClient.createProject).mockResolvedValue(createdProject);
     vi.mocked(apiClient.listProjectFiles).mockResolvedValue([]);
     vi.mocked(apiClient.createManagedFile).mockResolvedValue(createdFile);
+    vi.mocked(apiClient.readProjectFileContent).mockResolvedValue({
+      id: 11,
+      project_id: 1,
+      relative_path: 'main.py',
+      language: 'Python',
+      size_bytes: 0,
+      sha256_hash: 'b'.repeat(64),
+      content: '',
+    });
 
     render(<App />);
 
@@ -276,7 +307,103 @@ describe('FIXMATE AI Dashboard', () => {
         relative_path: 'main.py',
         content: '',
       });
-      expect(screen.getByText('main.py')).toBeInTheDocument();
+      expect(screen.getByTestId('monaco-editor-input')).toBeInTheDocument();
+    });
+  });
+
+  it('edits and saves an existing file, handles Ctrl+S, unsaved guard, and stale conflict', async () => {
+    const project: ProjectRead = {
+      id: 1,
+      name: 'editor-repo',
+      root_path: 'D:/FIXMATE-AI/workspaces/editor-repo',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 1,
+      created_at: '2026-12-02T12:00:00Z',
+      updated_at: '2026-12-02T12:00:00Z',
+    };
+    const fileItem: ProjectFileRead = {
+      id: 21,
+      project_id: 1,
+      relative_path: 'app.py',
+      file_name: 'app.py',
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 9,
+      sha256_hash: 'a'.repeat(64),
+      last_modified_at: '2026-12-02T12:00:00Z',
+      indexed_at: '2026-12-02T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-02T12:00:00Z',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([project]);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([fileItem]);
+    vi.mocked(apiClient.readProjectFileContent).mockResolvedValue({
+      id: 21,
+      project_id: 1,
+      relative_path: 'app.py',
+      language: 'Python',
+      size_bytes: 9,
+      sha256_hash: 'a'.repeat(64),
+      content: 'print(1)\n',
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+    await userEvent.click(await screen.findByText('app.py'));
+
+    const editor = await screen.findByTestId('monaco-editor-input');
+    expect(editor).toHaveValue('print(1)\n');
+    expect(screen.getByTestId('editor-dirty-indicator')).toHaveTextContent('Saved');
+    expect(screen.getByRole('button', { name: /^save$/i })).toBeDisabled();
+
+    // Edit content -> dirty indicator & Save enabled
+    await userEvent.type(editor, 'x');
+    expect(screen.getByTestId('editor-dirty-indicator')).toHaveTextContent('Unsaved');
+    expect(screen.getByRole('button', { name: /^save$/i })).toBeEnabled();
+
+    // Unsaved changes warning on closing tab
+    await userEvent.click(screen.getByRole('button', { name: /close app\.py/i }));
+    expect(screen.getByText('Unsaved Changes')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+
+    // Stale conflict on Ctrl+S
+    vi.mocked(apiClient.updateProjectFileContent).mockRejectedValueOnce(
+      new ApiClientError('File has been modified since it was loaded.', 409, 'STALE_FILE_CONFLICT')
+    );
+    await userEvent.keyboard('{Control>}s{/Control}');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /reload latest/i })).toBeInTheDocument();
+    });
+
+    // Retry Save succeeds
+    vi.mocked(apiClient.updateProjectFileContent).mockResolvedValueOnce({
+      id: 21,
+      project_id: 1,
+      relative_path: 'app.py',
+      language: 'Python',
+      size_bytes: 10,
+      sha256_hash: 'c'.repeat(64),
+      content: 'print(1)\nx',
+    });
+    await userEvent.click(screen.getByRole('button', { name: /retry save/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('editor-dirty-indicator')).toHaveTextContent('Saved');
     });
   });
 
@@ -508,6 +635,374 @@ describe('FIXMATE AI Dashboard', () => {
 
     await waitFor(() => {
       expect(apiClient.uploadManagedFiles).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('saves multiple dirty tabs sequentially, handles partial failure/retry, cancel, and discard', async () => {
+    const project: ProjectRead = {
+      id: 1,
+      name: 'multi-tab-repo',
+      root_path: 'D:/FIXMATE-AI/workspaces/multi-tab-repo',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 3,
+      created_at: '2026-12-02T12:00:00Z',
+      updated_at: '2026-12-02T12:00:00Z',
+    };
+    const makeFile = (id: number, path: string): ProjectFileRead => ({
+      id,
+      project_id: 1,
+      relative_path: path,
+      file_name: path,
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 5,
+      sha256_hash: String(id).repeat(64).slice(0, 64),
+      last_modified_at: '2026-12-02T12:00:00Z',
+      indexed_at: '2026-12-02T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-02T12:00:00Z',
+    });
+    const files = [makeFile(1, 'a.py'), makeFile(2, 'b.py'), makeFile(3, 'c.py')];
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([project]);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue(files);
+    vi.mocked(apiClient.listAnalyses).mockResolvedValue([]);
+    vi.mocked(apiClient.readProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 1,
+        project_id: 1,
+        relative_path: 'a.py',
+        language: 'Python',
+        size_bytes: 5,
+        sha256_hash: '1'.repeat(64),
+        content: 'a = 1',
+      })
+      .mockResolvedValueOnce({
+        id: 2,
+        project_id: 1,
+        relative_path: 'b.py',
+        language: 'Python',
+        size_bytes: 5,
+        sha256_hash: '2'.repeat(64),
+        content: 'b = 1',
+      })
+      .mockResolvedValueOnce({
+        id: 3,
+        project_id: 1,
+        relative_path: 'c.py',
+        language: 'Python',
+        size_bytes: 5,
+        sha256_hash: '3'.repeat(64),
+        content: 'c = 1',
+      });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+
+    // Open and dirty all 3 tabs
+    await userEvent.click(await screen.findByText('a.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '0');
+    await userEvent.click(screen.getByText('b.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '0');
+    await userEvent.click(screen.getByText('c.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '0');
+
+    // Attempt to navigate to Code Analysis -> 1st succeeds, 2nd fails -> stops navigation
+    vi.mocked(apiClient.updateProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 1,
+        project_id: 1,
+        relative_path: 'a.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'a'.repeat(64),
+        content: 'a = 10',
+      })
+      .mockRejectedValueOnce(new ApiClientError('Disk error', 500, 'FILE_WRITE_ERROR'));
+
+    await userEvent.click(screen.getAllByRole('button', { name: /^code analysis$/i })[1]);
+    expect(screen.getByText('Unsaved Changes')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /save & continue/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Failed to save 'b\.py': Disk error/i).length).toBeGreaterThanOrEqual(1);
+    });
+    // Navigation did NOT occur
+    expect(screen.getByText('Unsaved Changes')).toBeInTheDocument();
+
+    // Cancel preserves remaining dirty tabs (b.py and c.py)
+    await userEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(screen.getByTestId('monaco-editor-input')).toHaveValue('c = 10');
+
+    // Retry Save & Continue -> saves b.py and c.py and navigates to Code Analysis
+    vi.mocked(apiClient.updateProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 2,
+        project_id: 1,
+        relative_path: 'b.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'b'.repeat(64),
+        content: 'b = 10',
+      })
+      .mockResolvedValueOnce({
+        id: 3,
+        project_id: 1,
+        relative_path: 'c.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'c'.repeat(64),
+        content: 'c = 10',
+      });
+
+    await userEvent.click(screen.getAllByRole('button', { name: /^code analysis$/i })[1]);
+    await userEvent.click(screen.getByRole('button', { name: /save & continue/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Workspace File Discovery & Code Analysis/i)).toBeInTheDocument();
+    });
+
+    // Return to Projects, open a.py, make dirty, and test Discard
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+    vi.mocked(apiClient.readProjectFileContent).mockResolvedValueOnce({
+      id: 1,
+      project_id: 1,
+      relative_path: 'a.py',
+      language: 'Python',
+      size_bytes: 6,
+      sha256_hash: 'a'.repeat(64),
+      content: 'a = 10',
+    });
+    await userEvent.click(await screen.findByText('a.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '9');
+    await userEvent.click(screen.getByRole('button', { name: /back to projects directory/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^discard$/i }));
+    expect(screen.getByText('Projects Directory')).toBeInTheDocument();
+  });
+
+  it('protects sidebar navigation with Save & Continue, failure/retry, Cancel, and Discard', async () => {
+    const project: ProjectRead = {
+      id: 1,
+      name: 'sidebar-repo',
+      root_path: 'D:/FIXMATE-AI/workspaces/sidebar-repo',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 3,
+      created_at: '2026-12-02T12:00:00Z',
+      updated_at: '2026-12-02T12:00:00Z',
+    };
+    const makeFile = (id: number, path: string): ProjectFileRead => ({
+      id,
+      project_id: 1,
+      relative_path: path,
+      file_name: path,
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 5,
+      sha256_hash: String(id).repeat(64).slice(0, 64),
+      last_modified_at: '2026-12-02T12:00:00Z',
+      indexed_at: '2026-12-02T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-02T12:00:00Z',
+    });
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([project]);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([
+      makeFile(1, 'a.py'),
+      makeFile(2, 'b.py'),
+      makeFile(3, 'c.py'),
+    ]);
+    vi.mocked(apiClient.readProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 1,
+        project_id: 1,
+        relative_path: 'a.py',
+        language: 'Python',
+        size_bytes: 5,
+        sha256_hash: '1'.repeat(64),
+        content: 'a = 1',
+      })
+      .mockResolvedValueOnce({
+        id: 2,
+        project_id: 1,
+        relative_path: 'b.py',
+        language: 'Python',
+        size_bytes: 5,
+        sha256_hash: '2'.repeat(64),
+        content: 'b = 1',
+      });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+
+    // Dirty two tabs -> Sidebar Dashboard -> Save & Continue saves both before navigating
+    await userEvent.click(await screen.findByText('a.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '0');
+    await userEvent.click(screen.getByText('b.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '0');
+
+    vi.mocked(apiClient.updateProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 1,
+        project_id: 1,
+        relative_path: 'a.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'a'.repeat(64),
+        content: 'a = 10',
+      })
+      .mockResolvedValueOnce({
+        id: 2,
+        project_id: 1,
+        relative_path: 'b.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'b'.repeat(64),
+        content: 'b = 10',
+      });
+
+    await userEvent.click(screen.getByRole('button', { name: /^dashboard$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /save & continue/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Backend & System Health')).toBeInTheDocument();
+    });
+
+    // Return to Projects, open 3 files, dirty all 3 -> Sidebar Settings -> 2nd fails -> Cancel -> Retry -> Discard test
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+    vi.mocked(apiClient.readProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 1,
+        project_id: 1,
+        relative_path: 'a.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'a'.repeat(64),
+        content: 'a = 10',
+      })
+      .mockResolvedValueOnce({
+        id: 2,
+        project_id: 1,
+        relative_path: 'b.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'b'.repeat(64),
+        content: 'b = 10',
+      })
+      .mockResolvedValueOnce({
+        id: 3,
+        project_id: 1,
+        relative_path: 'c.py',
+        language: 'Python',
+        size_bytes: 5,
+        sha256_hash: '3'.repeat(64),
+        content: 'c = 1',
+      });
+
+    await userEvent.click(await screen.findByText('a.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '1');
+    await userEvent.click(screen.getByText('b.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '1');
+    await userEvent.click(screen.getByText('c.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '1');
+
+    vi.mocked(apiClient.updateProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 1,
+        project_id: 1,
+        relative_path: 'a.py',
+        language: 'Python',
+        size_bytes: 7,
+        sha256_hash: 'x'.repeat(64),
+        content: 'a = 101',
+      })
+      .mockRejectedValueOnce(new ApiClientError('Save failed', 500, 'FILE_WRITE_ERROR'));
+
+    await userEvent.click(screen.getByRole('button', { name: /^settings$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /save & continue/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Failed to save 'b\.py': Save failed/i).length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText(/Environment & API Configuration/i)).not.toBeInTheDocument();
+
+    // Cancel keeps editor & dirty tabs
+    await userEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(screen.getByTestId('monaco-editor-input')).toHaveValue('c = 11');
+
+    // Retry via Sidebar Settings -> succeeds and navigates
+    vi.mocked(apiClient.updateProjectFileContent)
+      .mockResolvedValueOnce({
+        id: 2,
+        project_id: 1,
+        relative_path: 'b.py',
+        language: 'Python',
+        size_bytes: 7,
+        sha256_hash: 'y'.repeat(64),
+        content: 'b = 101',
+      })
+      .mockResolvedValueOnce({
+        id: 3,
+        project_id: 1,
+        relative_path: 'c.py',
+        language: 'Python',
+        size_bytes: 6,
+        sha256_hash: 'z'.repeat(64),
+        content: 'c = 11',
+      });
+
+    await userEvent.click(screen.getByRole('button', { name: /^settings$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /save & continue/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Environment & API Configuration/i)).toBeInTheDocument();
+    });
+
+    // Return to Projects, open a.py, make dirty, and test Discard via Sidebar
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+    vi.mocked(apiClient.readProjectFileContent).mockResolvedValueOnce({
+      id: 1,
+      project_id: 1,
+      relative_path: 'a.py',
+      language: 'Python',
+      size_bytes: 7,
+      sha256_hash: 'x'.repeat(64),
+      content: 'a = 101',
+    });
+    await userEvent.click(await screen.findByText('a.py'));
+    await userEvent.type(await screen.findByTestId('monaco-editor-input'), '9');
+    await userEvent.click(screen.getByRole('button', { name: /^dashboard$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^discard$/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Backend & System Health')).toBeInTheDocument();
     });
   });
 });

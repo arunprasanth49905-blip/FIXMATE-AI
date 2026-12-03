@@ -6,6 +6,7 @@ import type {
   CodeAnalysisRead,
   DashboardOverviewResponse,
   FileContentResponse,
+  FileContentUpdateRequest,
   FileScanResponse,
   FileUploadRequest,
   FileUploadResponse,
@@ -132,6 +133,15 @@ export const apiClient = {
     }),
   readProjectFileContent: (projectId: number, fileId: number): Promise<FileContentResponse> =>
     requestJson<FileContentResponse>(`/projects/${projectId}/files/${fileId}/content`),
+  updateProjectFileContent: (
+    projectId: number,
+    fileId: number,
+    payload: FileContentUpdateRequest
+  ): Promise<FileContentResponse> =>
+    requestJson<FileContentResponse>(`/projects/${projectId}/files/${fileId}/content`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   deleteProjectFile: (projectId: number, fileId: number): Promise<void> =>
     requestJson<void>(`/projects/${projectId}/files/${fileId}`, { method: 'DELETE' }),
   listAnalyses: (projectId?: number): Promise<CodeAnalysisRead[]> =>

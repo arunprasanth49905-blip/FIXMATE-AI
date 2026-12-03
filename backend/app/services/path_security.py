@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -651,3 +652,80 @@ class PathSecurityService:
                 os.close(fd)
 
         return Path(os.path.realpath(target))
+
+    def safe_atomic_update_file(
+        self,
+        project_root: Path,
+        relative_path: str,
+        content_bytes: bytes,
+        max_bytes: int,
+    ) -> Path:
+        """Safely validate and atomically replace an existing managed file's content."""
+        target = self.resolve_safe_file(project_root, relative_path)
+
+        if self.get_managed_file_language(relative_path) is None:
+            raise AppException(
+                message="Unsupported file extension. Allowed: .py, .js, .jsx, .ts, .tsx, .md, .txt, .json.",
+                code="UNSUPPORTED_FILE_TYPE",
+                status_code=400,
+            )
+
+        if len(content_bytes) > max_bytes:
+            raise AppException(
+                message=f"File exceeds maximum allowed size of {max_bytes} bytes.",
+                code="FILE_TOO_LARGE",
+                status_code=400,
+            )
+
+        if b"\x00" in content_bytes:
+            raise AppException(
+                message="Binary content (null bytes) is not permitted.",
+                code="BINARY_FILE_FORBIDDEN",
+                status_code=400,
+            )
+
+        try:
+            content_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AppException(
+                message="File content must be valid UTF-8 text.",
+                code="INVALID_ENCODING",
+                status_code=400,
+            ) from exc
+
+        # Re-verify target is still not a symlink/reparse point right before atomic replace
+        if is_symlink_or_reparse_point(target):
+            raise AppException(
+                message="Symbolic links and junctions are not permitted.",
+                code="SYMLINK_FORBIDDEN",
+                status_code=403,
+            )
+
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=".fixmate_tmp_",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(content_bytes)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+            os.replace(tmp_path, target)
+            tmp_path = None
+            return Path(os.path.realpath(target))
+        except OSError as exc:
+            raise AppException(
+                message="Failed to atomically save file content.",
+                code="FILE_WRITE_ERROR",
+                status_code=500,
+            ) from exc
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass

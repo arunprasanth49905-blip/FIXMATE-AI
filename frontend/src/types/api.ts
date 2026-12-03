@@ -140,7 +140,13 @@ export interface FileContentResponse {
   relative_path: string;
   language: string | null;
   size_bytes: number;
+  sha256_hash: string;
   content: string;
+}
+
+export interface FileContentUpdateRequest {
+  content: string;
+  expected_sha256: string;
 }
 
 export interface CodeAnalysisRead {

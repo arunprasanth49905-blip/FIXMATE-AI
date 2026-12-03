@@ -11,6 +11,7 @@ from app.schemas.domain import (
     BugFindingRead,
     CodeAnalysisRead,
     FileContentResponse,
+    FileContentUpdateRequest,
     FileScanResponse,
     FileUploadRequest,
     FileUploadResponse,
@@ -163,6 +164,25 @@ async def read_project_file_content(
         db,
         project_id,
         file_id,
+        settings=request.app.state.settings,
+        path_security=request.app.state.path_security,
+    )
+
+
+@router.put("/{project_id}/files/{file_id}/content", response_model=FileContentResponse)
+async def update_project_file_content(
+    project_id: int,
+    file_id: int,
+    payload: FileContentUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> FileContentResponse:
+    """Atomically save edited UTF-8 content to an existing managed project file."""
+    return DomainService.update_project_file_content(
+        db,
+        project_id,
+        file_id,
+        payload,
         settings=request.app.state.settings,
         path_security=request.app.state.path_security,
     )

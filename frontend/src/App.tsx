@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiClientError, apiClient } from './api/client';
 import { BugDetectionView } from './components/BugDetectionView';
 import { CodeAnalysisView } from './components/CodeAnalysisView';
@@ -40,6 +40,8 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
   const [selectedAnalysisId, setSelectedAnalysisId] = useState<number | null>(null);
+  const [hasUnsavedEditorChanges, setHasUnsavedEditorChanges] = useState(false);
+  const projectsNavGuardRef = useRef<((label: string, proceed: () => void) => void) | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -131,11 +133,30 @@ export function App() {
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeSection) ?? NAV_ITEMS[0];
 
+  const handleNavigateSection = (nextSection: NavSectionId) => {
+    if (
+      activeSection === 'projects' &&
+      nextSection !== 'projects' &&
+      hasUnsavedEditorChanges &&
+      projectsNavGuardRef.current
+    ) {
+      projectsNavGuardRef.current(
+        'Save unsaved editor changes before navigating away?',
+        () => {
+          setHasUnsavedEditorChanges(false);
+          setActiveSection(nextSection);
+        }
+      );
+      return;
+    }
+    setActiveSection(nextSection);
+  };
+
   return (
     <div className="app-shell">
       <Sidebar
         activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        onSelectSection={handleNavigateSection}
         isOpen={mobileMenuOpen}
         onClose={() => setMobileMenuOpen(false)}
       />
@@ -145,7 +166,7 @@ export function App() {
           title={activeNav.label}
           backendStatus={backendStatus}
           onRefresh={() => void loadDashboardData()}
-          onNewAnalysis={() => setActiveSection('code-analysis')}
+          onNewAnalysis={() => handleNavigateSection('code-analysis')}
           onOpenMenu={() => setMobileMenuOpen(true)}
           isRefreshing={loading}
         />
@@ -180,13 +201,17 @@ export function App() {
               onDeleteProject={handleDeleteProject}
               onRetry={() => void loadDashboardData()}
               onRefreshProjects={loadDashboardData}
+              onDirtyStateChange={setHasUnsavedEditorChanges}
+              navigationGuardRef={projectsNavGuardRef}
               onOpenCodeAnalysis={(projectId) => {
                 setSelectedProjectId(projectId);
+                setHasUnsavedEditorChanges(false);
                 setActiveSection('code-analysis');
               }}
               onOpenBugDetection={(projectId) => {
                 setSelectedProjectId(projectId);
                 setSelectedAnalysisId(null);
+                setHasUnsavedEditorChanges(false);
                 setActiveSection('bug-detection');
               }}
             />

@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type MutableRefObject,
+} from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -17,8 +26,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { ApiClientError, apiClient } from '../api/client';
+import { CodeEditorPanel, type EditorTabState } from './CodeEditorPanel';
 import type {
-  FileContentResponse,
   ProjectCreate,
   ProjectFileRead,
   ProjectRead,
@@ -38,6 +47,8 @@ interface ProjectsViewProps {
   onRefreshProjects: () => Promise<void>;
   onOpenCodeAnalysis: (projectId: number) => void;
   onOpenBugDetection: (projectId: number) => void;
+  onDirtyStateChange?: (hasUnsaved: boolean) => void;
+  navigationGuardRef?: MutableRefObject<((label: string, proceed: () => void) => void) | null>;
 }
 
 const LANGUAGE_OPTIONS = ['Python', 'JavaScript', 'TypeScript', 'General'] as const;
@@ -75,6 +86,8 @@ export function ProjectsView({
   onRefreshProjects,
   onOpenCodeAnalysis,
   onOpenBugDetection,
+  onDirtyStateChange,
+  navigationGuardRef,
 }: ProjectsViewProps) {
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -96,15 +109,27 @@ export function ProjectsView({
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
-  // Opened Project Workspace
+  // Opened Project Workspace & Code Editor
   const [openedProjectId, setOpenedProjectId] = useState<number | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<ProjectFileRead[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
   const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
-  const [selectedFilePreview, setSelectedFilePreview] = useState<FileContentResponse | null>(null);
-  const [loadingPreview, setLoadingPreview] = useState(false);
+
+  const [openTabs, setOpenTabs] = useState<EditorTabState[]>([]);
+  const [activeFileId, setActiveFileId] = useState<number | null>(null);
+  const [loadingEditorFile, setLoadingEditorFile] = useState(false);
+  const [isSavingFile, setIsSavingFile] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [isStaleConflict, setIsStaleConflict] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [pendingUnsavedAction, setPendingUnsavedAction] = useState<{
+    label: string;
+    fileIds: number[];
+    errorMessage: string | null;
+    proceed: () => void;
+  } | null>(null);
 
   // Create File Dialog
   const [showNewFileModal, setShowNewFileModal] = useState(false);
@@ -122,6 +147,25 @@ export function ProjectsView({
     [projects, openedProjectId]
   );
 
+  const hasUnsavedChanges = useMemo(
+    () => openTabs.some((t) => t.content !== t.savedContent),
+    [openTabs]
+  );
+
+  useEffect(() => {
+    onDirtyStateChange?.(hasUnsavedChanges);
+  }, [hasUnsavedChanges, onDirtyStateChange]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedChanges]);
+
   const loadWorkspaceFiles = useCallback(async (projectId: number) => {
     setLoadingFiles(true);
     setFilesError(null);
@@ -138,9 +182,16 @@ export function ProjectsView({
   useEffect(() => {
     if (openedProjectId !== null) {
       void loadWorkspaceFiles(openedProjectId);
-      setSelectedFilePreview(null);
+      setOpenTabs([]);
+      setActiveFileId(null);
+      setSaveError(null);
+      setIsStaleConflict(false);
+      setSaveNotice(null);
       setWorkspaceNotice(null);
       setWorkspaceActionError(null);
+    } else {
+      setOpenTabs([]);
+      setActiveFileId(null);
     }
   }, [openedProjectId, loadWorkspaceFiles]);
 
@@ -243,10 +294,26 @@ export function ProjectsView({
         relative_path: newFileName.trim(),
         content: newFileContent,
       });
+      const loaded = await apiClient.readProjectFileContent(openedProject.id, created.id);
+      setOpenTabs((prev) => [
+        ...prev.filter((t) => t.fileId !== created.id),
+        {
+          fileId: loaded.id,
+          relativePath: loaded.relative_path,
+          language: loaded.language,
+          content: loaded.content,
+          savedContent: loaded.content,
+          sha256Hash: loaded.sha256_hash,
+        },
+      ]);
+      setActiveFileId(loaded.id);
+      setSaveError(null);
+      setIsStaleConflict(false);
+      setSaveNotice(null);
       setShowNewFileModal(false);
       setNewFileName('');
       setNewFileContent('');
-      setWorkspaceNotice(`Created '${created.relative_path}' in managed workspace.`);
+      setWorkspaceNotice(`Created '${created.relative_path}' and opened it in the editor.`);
       setWorkspaceActionError(null);
       await Promise.all([loadWorkspaceFiles(openedProject.id), onRefreshProjects()]);
     } catch (err) {
@@ -301,30 +368,180 @@ export function ProjectsView({
     }
   };
 
-  const handlePreviewFile = async (file: ProjectFileRead) => {
+  const handleOpenFileInEditor = async (file: ProjectFileRead, forceReload = false) => {
     if (!openedProject) return;
-    setLoadingPreview(true);
+    const existingTab = openTabs.find((t) => t.fileId === file.id);
+    if (existingTab && !forceReload) {
+      setActiveFileId(file.id);
+      setSaveError(null);
+      setIsStaleConflict(false);
+      setSaveNotice(null);
+      return;
+    }
+
+    setLoadingEditorFile(true);
     setWorkspaceActionError(null);
+    setSaveError(null);
+    setIsStaleConflict(false);
+    setSaveNotice(null);
     try {
       const data = await apiClient.readProjectFileContent(openedProject.id, file.id);
-      setSelectedFilePreview(data);
+      setOpenTabs((prev) => {
+        const nextTab: EditorTabState = {
+          fileId: data.id,
+          relativePath: data.relative_path,
+          language: data.language,
+          content: data.content,
+          savedContent: data.content,
+          sha256Hash: data.sha256_hash,
+        };
+        const exists = prev.some((t) => t.fileId === data.id);
+        return exists
+          ? prev.map((t) => (t.fileId === data.id ? nextTab : t))
+          : [...prev, nextTab];
+      });
+      setActiveFileId(data.id);
     } catch (err) {
       setWorkspaceActionError(
         err instanceof ApiClientError ? err.message : 'Failed to load file contents.'
       );
     } finally {
-      setLoadingPreview(false);
+      setLoadingEditorFile(false);
     }
   };
+
+  const handleSaveTabsSequentially = async (
+    targetFileIds: number[]
+  ): Promise<{ ok: boolean; failedFileIds: number[]; errorMessage: string | null }> => {
+    if (!openedProject || targetFileIds.length === 0) {
+      return { ok: true, failedFileIds: [], errorMessage: null };
+    }
+
+    setIsSavingFile(true);
+    setSaveError(null);
+    setIsStaleConflict(false);
+    setSaveNotice(null);
+
+    const remainingIds = [...targetFileIds];
+    let anySaved = false;
+
+    try {
+      for (const fid of targetFileIds) {
+        const tab = openTabs.find((t) => t.fileId === fid);
+        if (!tab || tab.content === tab.savedContent) {
+          remainingIds.shift();
+          continue;
+        }
+
+        try {
+          const updated = await apiClient.updateProjectFileContent(openedProject.id, tab.fileId, {
+            content: tab.content,
+            expected_sha256: tab.sha256Hash,
+          });
+          anySaved = true;
+          setOpenTabs((prev) =>
+            prev.map((t) =>
+              t.fileId === tab.fileId
+                ? {
+                    ...t,
+                    content: updated.content,
+                    savedContent: updated.content,
+                    sha256Hash: updated.sha256_hash,
+                  }
+                : t
+            )
+          );
+          remainingIds.shift();
+        } catch (err) {
+          const apiErr = err instanceof ApiClientError ? err : null;
+          const reason = apiErr ? apiErr.message : 'Failed to save file changes.';
+          const message = `Failed to save '${tab.relativePath}': ${reason}`;
+          setIsStaleConflict(apiErr?.code === 'STALE_FILE_CONFLICT');
+          setSaveError(message);
+          if (anySaved) {
+            await Promise.all([loadWorkspaceFiles(openedProject.id), onRefreshProjects()]);
+          }
+          return { ok: false, failedFileIds: remainingIds, errorMessage: message };
+        }
+      }
+
+      if (anySaved) {
+        setSaveNotice(
+          targetFileIds.length === 1
+            ? `Saved '${openTabs.find((t) => t.fileId === targetFileIds[0])?.relativePath ?? 'file'}'.`
+            : `Saved ${targetFileIds.length} file(s).`
+        );
+        await Promise.all([loadWorkspaceFiles(openedProject.id), onRefreshProjects()]);
+      }
+      return { ok: true, failedFileIds: [], errorMessage: null };
+    } finally {
+      setIsSavingFile(false);
+    }
+  };
+
+  const handleSaveTab = async (targetFileId: number | null = activeFileId): Promise<boolean> => {
+    if (targetFileId === null) return true;
+    const res = await handleSaveTabsSequentially([targetFileId]);
+    return res.ok;
+  };
+
+  const closeTabImmediately = (fileId: number) => {
+    setOpenTabs((prev) => {
+      const next = prev.filter((t) => t.fileId !== fileId);
+      if (activeFileId === fileId) {
+        setActiveFileId(next[next.length - 1]?.fileId ?? null);
+      }
+      return next;
+    });
+    setSaveError(null);
+    setIsStaleConflict(false);
+    setSaveNotice(null);
+  };
+
+  const handleRequestCloseTab = (fileId: number) => {
+    const tab = openTabs.find((t) => t.fileId === fileId);
+    if (tab && tab.content !== tab.savedContent) {
+      setPendingUnsavedAction({
+        label: `Save changes to '${tab.relativePath}' before closing?`,
+        fileIds: [fileId],
+        errorMessage: null,
+        proceed: () => closeTabImmediately(fileId),
+      });
+      return;
+    }
+    closeTabImmediately(fileId);
+  };
+
+  const runWithUnsavedGuard = (label: string, proceed: () => void) => {
+    const dirtyIds = openTabs
+      .filter((t) => t.content !== t.savedContent)
+      .map((t) => t.fileId);
+    if (dirtyIds.length > 0) {
+      setPendingUnsavedAction({
+        label,
+        fileIds: dirtyIds,
+        errorMessage: null,
+        proceed,
+      });
+      return;
+    }
+    proceed();
+  };
+
+  useEffect(() => {
+    if (!navigationGuardRef) return;
+    navigationGuardRef.current = runWithUnsavedGuard;
+    return () => {
+      navigationGuardRef.current = null;
+    };
+  });
 
   const handleDeleteFile = async (file: ProjectFileRead) => {
     if (!openedProject) return;
     setWorkspaceActionError(null);
     try {
       await apiClient.deleteProjectFile(openedProject.id, file.id);
-      if (selectedFilePreview?.id === file.id) {
-        setSelectedFilePreview(null);
-      }
+      closeTabImmediately(file.id);
       setWorkspaceNotice(`Deleted '${file.relative_path}'.`);
       await Promise.all([loadWorkspaceFiles(openedProject.id), onRefreshProjects()]);
     } catch (err) {
@@ -348,7 +565,11 @@ export function ProjectsView({
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => setOpenedProjectId(null)}
+                  onClick={() =>
+                    runWithUnsavedGuard('You have unsaved changes in the editor.', () =>
+                      setOpenedProjectId(null)
+                    )
+                  }
                 >
                   <ArrowLeft size={15} />
                   <span>Back to Projects Directory</span>
@@ -367,7 +588,11 @@ export function ProjectsView({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => onOpenCodeAnalysis(openedProject.id)}
+                onClick={() =>
+                  runWithUnsavedGuard('Save changes before running Code Analysis?', () =>
+                    onOpenCodeAnalysis(openedProject.id)
+                  )
+                }
               >
                 <SearchCode size={15} />
                 <span>Code Analysis</span>
@@ -375,7 +600,11 @@ export function ProjectsView({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => onOpenBugDetection(openedProject.id)}
+                onClick={() =>
+                  runWithUnsavedGuard('Save changes before viewing Bug Detection?', () =>
+                    onOpenBugDetection(openedProject.id)
+                  )
+                }
               >
                 <Bug size={15} />
                 <span>Bug Detection</span>
@@ -438,7 +667,7 @@ export function ProjectsView({
           )}
         </section>
 
-        <div className="grid-2">
+        <div className="workspace-editor-layout">
           <section className="card">
             <div className="card-header">
               <div className="card-title-group">
@@ -446,7 +675,7 @@ export function ProjectsView({
                   <FileCode2 size={17} />
                   <span>Workspace Files ({workspaceFiles.length})</span>
                 </h3>
-                <p className="card-subtitle">Select a file to inspect its contents</p>
+                <p className="card-subtitle">Select a file to edit in Monaco</p>
               </div>
             </div>
 
@@ -476,95 +705,174 @@ export function ProjectsView({
                 <h4 className="empty-title">Workspace is Empty</h4>
                 <p className="empty-desc">
                   Create a new file or upload existing Python, JavaScript, or TypeScript source
-                  files to begin analysis.
+                  files to begin editing.
                 </p>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {workspaceFiles.map((file) => (
-                  <div
-                    key={file.id}
-                    className="kv-item"
-                    style={{
-                      flexDirection: 'row',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      border:
-                        selectedFilePreview?.id === file.id
+                {workspaceFiles.map((file) => {
+                  const isActive = activeFileId === file.id;
+                  const tabState = openTabs.find((t) => t.fileId === file.id);
+                  const fileDirty = tabState ? tabState.content !== tabState.savedContent : false;
+                  return (
+                    <div
+                      key={file.id}
+                      className="kv-item"
+                      style={{
+                        flexDirection: 'row',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        border: isActive
                           ? '1px solid var(--brand-primary)'
                           : '1px solid var(--border-color)',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void handlePreviewFile(file)}
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        padding: 0,
-                        textAlign: 'left',
-                        flex: 1,
-                        minWidth: 0,
                       }}
                     >
-                      <div className="kv-value">{file.relative_path}</div>
-                      <div className="card-subtitle">
-                        {file.language || 'File'} · {file.size_bytes} bytes
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={`Delete file ${file.relative_path}`}
-                      onClick={() => void handleDeleteFile(file)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))}
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenFileInEditor(file)}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          padding: 0,
+                          textAlign: 'left',
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div className="kv-value">
+                          {file.relative_path} {fileDirty ? '●' : ''}
+                        </div>
+                        <div className="card-subtitle">
+                          {file.language || 'File'} · {file.size_bytes} bytes
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Delete file ${file.relative_path}`}
+                        onClick={() => void handleDeleteFile(file)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
 
-          <section className="card">
-            <div className="card-header">
-              <div className="card-title-group">
-                <h3 className="card-title">File Preview</h3>
-                <p className="card-subtitle">
-                  {selectedFilePreview ? selectedFilePreview.relative_path : 'No file selected'}
-                </p>
+          <CodeEditorPanel
+            tabs={openTabs}
+            activeFileId={activeFileId}
+            loadingFile={loadingEditorFile}
+            isSaving={isSavingFile}
+            saveError={saveError}
+            isStaleConflict={isStaleConflict}
+            saveNotice={saveNotice}
+            onSelectTab={(fid) => {
+              setActiveFileId(fid);
+              setSaveError(null);
+              setIsStaleConflict(false);
+              setSaveNotice(null);
+            }}
+            onCloseTab={handleRequestCloseTab}
+            onChangeContent={(fid, value) => {
+              setOpenTabs((prev) =>
+                prev.map((t) => (t.fileId === fid ? { ...t, content: value } : t))
+              );
+              setSaveNotice(null);
+            }}
+            onSaveActive={() => void handleSaveTab(activeFileId)}
+            onReloadActive={() => {
+              const target = workspaceFiles.find((f) => f.id === activeFileId);
+              if (target) void handleOpenFileInEditor(target, true);
+            }}
+          />
+        </div>
+
+        {/* Unsaved Changes Confirmation Dialog */}
+        {pendingUnsavedAction && (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="unsaved-changes-title"
+          >
+            <div className="modal-card">
+              <h3 id="unsaved-changes-title" className="card-title">
+                <AlertCircle size={17} />
+                <span>Unsaved Changes</span>
+              </h3>
+              <p className="card-subtitle">{pendingUnsavedAction.label}</p>
+              <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                Unsaved file(s):{' '}
+                {pendingUnsavedAction.fileIds
+                  .map((id) => openTabs.find((t) => t.fileId === id)?.relativePath)
+                  .filter(Boolean)
+                  .join(', ')}
+              </div>
+              {pendingUnsavedAction.errorMessage && (
+                <div className="alert alert-danger" role="alert">
+                  <div className="alert-body">
+                    <AlertCircle size={16} />
+                    <span>{pendingUnsavedAction.errorMessage}</span>
+                  </div>
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={isSavingFile}
+                  onClick={() => setPendingUnsavedAction(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={isSavingFile}
+                  onClick={() => {
+                    const action = pendingUnsavedAction;
+                    setPendingUnsavedAction(null);
+                    action.proceed();
+                  }}
+                >
+                  Discard
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={isSavingFile}
+                  onClick={async () => {
+                    const action = pendingUnsavedAction;
+                    const res = await handleSaveTabsSequentially(action.fileIds);
+                    if (res.ok) {
+                      setPendingUnsavedAction(null);
+                      action.proceed();
+                    } else {
+                      setPendingUnsavedAction((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              fileIds: res.failedFileIds,
+                              errorMessage: res.errorMessage,
+                            }
+                          : null
+                      );
+                    }
+                  }}
+                >
+                  {isSavingFile
+                    ? 'Saving...'
+                    : pendingUnsavedAction.errorMessage
+                      ? 'Retry Save & Continue'
+                      : 'Save & Continue'}
+                </button>
               </div>
             </div>
-
-            {loadingPreview ? (
-              <div className="empty-state">
-                <Loader2 size={20} className="spin" />
-                <p className="empty-desc">Loading file content...</p>
-              </div>
-            ) : selectedFilePreview ? (
-              <pre
-                style={{
-                  margin: 0,
-                  padding: '14px',
-                  borderRadius: '8px',
-                  background: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-color)',
-                  fontSize: '12.5px',
-                  overflowX: 'auto',
-                  maxHeight: '420px',
-                }}
-              >
-                <code>{selectedFilePreview.content || '(Empty file)'}</code>
-              </pre>
-            ) : (
-              <div className="empty-state">
-                <p className="empty-desc">
-                  Click any file in the Workspace Files list to preview its contents.
-                </p>
-              </div>
-            )}
-          </section>
-        </div>
+          </div>
+        )}
 
         {/* Create File Dialog */}
         {showNewFileModal && (

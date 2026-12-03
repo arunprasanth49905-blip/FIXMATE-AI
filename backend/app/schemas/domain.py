@@ -241,4 +241,14 @@ class FileContentResponse(BaseModel):
     relative_path: str
     language: Optional[str]
     size_bytes: int
+    sha256_hash: str
     content: str
+
+
+class FileContentUpdateRequest(BaseModel):
+    content: str = Field(default="", max_length=1024 * 1024)
+    expected_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-fA-F]{64}$",
+    )

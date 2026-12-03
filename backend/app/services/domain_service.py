@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import hashlib
+import re
 import shutil
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -26,6 +27,7 @@ from app.schemas.domain import (
     CodeAnalysisUpdate,
     DashboardOverviewResponse,
     FileContentResponse,
+    FileContentUpdateRequest,
     FileUploadRequest,
     FileUploadResponse,
     ManagedFileCreateRequest,
@@ -418,13 +420,97 @@ class DomainService:
                 status_code=400,
             ) from exc
 
+        actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         return FileContentResponse(
             id=pf.id,
             project_id=pf.project_id,
             relative_path=pf.relative_path,
             language=pf.language,
             size_bytes=len(raw_bytes),
+            sha256_hash=actual_sha256,
             content=text,
+        )
+
+    @staticmethod
+    def update_project_file_content(
+        db: Session,
+        project_id: int,
+        file_id: int,
+        payload: FileContentUpdateRequest,
+        settings: Settings,
+        path_security: PathSecurityService,
+    ) -> FileContentResponse:
+        project = DomainService.get_project(db, project_id)
+        pf = db.get(ProjectFile, file_id)
+        if pf is None or pf.project_id != project_id or pf.status != "active":
+            raise AppException(
+                message=f"ProjectFile {file_id} not found for project {project_id}.",
+                code="NOT_FOUND",
+                status_code=404,
+            )
+
+        project_root = path_security.validate_project_root(project.root_path)
+        previous_bytes = path_security.safe_open_read_bytes(
+            project_root, pf.relative_path, settings.max_file_size_bytes
+        )
+        current_sha256 = hashlib.sha256(previous_bytes).hexdigest()
+
+        expected_sha256 = (payload.expected_sha256 or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise AppException(
+                message="A valid 64-character hexadecimal expected_sha256 hash is required.",
+                code="INVALID_SHA256",
+                status_code=422,
+            )
+
+        if expected_sha256 != current_sha256:
+            raise AppException(
+                message="File has been modified since it was loaded. Reload the latest version before saving.",
+                code="STALE_FILE_CONFLICT",
+                status_code=409,
+            )
+
+        new_bytes = payload.content.encode("utf-8")
+        new_sha256 = hashlib.sha256(new_bytes).hexdigest()
+
+        path_security.safe_atomic_update_file(
+            project_root,
+            pf.relative_path,
+            new_bytes,
+            settings.max_file_size_bytes,
+        )
+
+        now = datetime.now(timezone.utc)
+        pf.size_bytes = len(new_bytes)
+        pf.sha256_hash = new_sha256
+        pf.last_modified_at = now
+        pf.indexed_at = now
+        project.updated_at = now
+
+        try:
+            _commit_or_raise(db)
+        except Exception:
+            # Compensating restore of previous bytes if database commit failed
+            try:
+                path_security.safe_atomic_update_file(
+                    project_root,
+                    pf.relative_path,
+                    previous_bytes,
+                    settings.max_file_size_bytes,
+                )
+            except Exception:
+                pass
+            raise
+
+        db.refresh(pf)
+        return FileContentResponse(
+            id=pf.id,
+            project_id=pf.project_id,
+            relative_path=pf.relative_path,
+            language=pf.language,
+            size_bytes=len(new_bytes),
+            sha256_hash=new_sha256,
+            content=payload.content,
         )
 
     @staticmethod
