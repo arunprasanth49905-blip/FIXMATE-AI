@@ -43,8 +43,11 @@ export function CodeAnalysisView({
   const [scanError, setScanError] = useState<string | null>(null);
 
   const [useGemini, setUseGemini] = useState(true);
+  const [analysisScope, setAnalysisScope] = useState<'project' | 'selected'>('project');
+  const [selectedFileIds, setSelectedFileIds] = useState<number[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [lastAnalysisResult, setLastAnalysisResult] = useState<CodeAnalysisRead | null>(null);
 
   const activeProjectId = selectedProjectId ?? projects[0]?.id ?? null;
 
@@ -54,7 +57,7 @@ export function CodeAnalysisView({
     try {
       const [fileList, analysisList] = await Promise.all([
         apiClient.listProjectFiles(projectId),
-        apiClient.listAnalyses(projectId),
+        apiClient.listAnalyses(projectId, { onlyWithFindings: true }),
       ]);
       setFiles(fileList);
       setAnalyses(analysisList);
@@ -74,7 +77,17 @@ export function CodeAnalysisView({
       setFiles([]);
       setAnalyses([]);
     }
+    setSelectedFileIds([]);
+    setLastAnalysisResult(null);
+    setAnalysisError(null);
+    setScanResult(null);
+    setScanError(null);
   }, [activeProjectId, loadProjectDetails]);
+
+  useEffect(() => {
+    const activeIdSet = new Set(files.filter((f) => f.status === 'active').map((f) => f.id));
+    setSelectedFileIds((prev) => prev.filter((id) => activeIdSet.has(id)));
+  }, [files]);
 
   const handleScanFiles = async () => {
     if (activeProjectId === null) return;
@@ -93,10 +106,21 @@ export function CodeAnalysisView({
 
   const handleStartAnalysis = async () => {
     if (activeProjectId === null) return;
+    if (analysisScope === 'selected' && selectedFileIds.length === 0) {
+      setAnalysisError('Select at least one file to run selected-file analysis.');
+      return;
+    }
     setIsAnalyzing(true);
     setAnalysisError(null);
+    setLastAnalysisResult(null);
     try {
-      await apiClient.analyzeProject(activeProjectId, { use_gemini: useGemini });
+      const result = await apiClient.analyzeProject(
+        activeProjectId,
+        analysisScope === 'selected'
+          ? { use_gemini: useGemini, file_ids: selectedFileIds }
+          : { use_gemini: useGemini }
+      );
+      setLastAnalysisResult(result);
       await loadProjectDetails(activeProjectId);
       onAnalysisCompleted();
     } catch (err) {
@@ -105,6 +129,16 @@ export function CodeAnalysisView({
       setIsAnalyzing(false);
     }
   };
+
+  const toggleSelectedFile = (fileId: number) => {
+    setSelectedFileIds((prev) =>
+      prev.includes(fileId) ? prev.filter((id) => id !== fileId) : [...prev, fileId]
+    );
+  };
+
+  const visibleAnalyses = analyses.filter(
+    (run) => run.total_findings > 0 && run.status !== 'failed'
+  );
 
   if (projects.length === 0) {
     return (
@@ -185,6 +219,101 @@ export function CodeAnalysisView({
           </div>
         </div>
 
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+            <span className="kv-label">Analysis Scope:</span>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
+              <input
+                type="radio"
+                name="analysis-scope"
+                value="project"
+                checked={analysisScope === 'project'}
+                onChange={() => {
+                  setAnalysisScope('project');
+                  setAnalysisError(null);
+                }}
+              />
+              <span>Full Project ({activeFiles.length} file(s))</span>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
+              <input
+                type="radio"
+                name="analysis-scope"
+                value="selected"
+                checked={analysisScope === 'selected'}
+                onChange={() => {
+                  setAnalysisScope('selected');
+                  setAnalysisError(null);
+                }}
+              />
+              <span>Selected Files ({selectedFileIds.length} selected)</span>
+            </label>
+          </div>
+
+          {analysisScope === 'selected' && (
+            <div
+              className="kv-item"
+              data-testid="analysis-file-selector"
+              style={{ gap: '8px', padding: '12px' }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span className="kv-label">Choose files to analyze in this run</span>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setSelectedFileIds(activeFiles.map((f) => f.id))}
+                    disabled={activeFiles.length === 0}
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setSelectedFileIds([])}
+                    disabled={selectedFileIds.length === 0}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+              {activeFiles.length === 0 ? (
+                <span className="card-subtitle">No active indexed files available.</span>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {activeFiles.map((file) => (
+                    <label
+                      key={file.id}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontSize: '13px',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedFileIds.includes(file.id)}
+                        onChange={() => toggleSelectedFile(file.id)}
+                      />
+                      <span>{file.relative_path}</span>
+                      <span className="card-subtitle">({file.language || 'Unknown'})</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
           <button
             type="button"
@@ -200,7 +329,12 @@ export function CodeAnalysisView({
             type="button"
             className="btn btn-primary"
             onClick={() => void handleStartAnalysis()}
-            disabled={isAnalyzing || isScanning || activeFiles.length === 0}
+            disabled={
+              isAnalyzing ||
+              isScanning ||
+              activeFiles.length === 0 ||
+              (analysisScope === 'selected' && selectedFileIds.length === 0)
+            }
           >
             {isAnalyzing ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
             <span>{isAnalyzing ? 'Analyzing Code...' : 'Start Analysis'}</span>
@@ -251,6 +385,55 @@ export function CodeAnalysisView({
           </div>
         )}
 
+        {lastAnalysisResult && (
+          <div
+            className={`alert ${
+              lastAnalysisResult.status === 'failed'
+                ? 'alert-danger'
+                : lastAnalysisResult.total_findings === 0
+                  ? 'alert-success'
+                  : 'alert-warning'
+            }`}
+            role={lastAnalysisResult.status === 'failed' ? 'alert' : 'status'}
+            data-testid="analysis-result"
+          >
+            <div className="alert-body">
+              {lastAnalysisResult.status === 'failed' || lastAnalysisResult.total_findings > 0 ? (
+                <AlertCircle size={16} />
+              ) : (
+                <CheckCircle2 size={16} />
+              )}
+              <div>
+                <div className="alert-title">
+                  {lastAnalysisResult.status === 'failed'
+                    ? 'Analysis failed.'
+                    : lastAnalysisResult.total_findings === 0
+                      ? 'No bugs detected. Your code looks good.'
+                      : `Analysis completed. ${lastAnalysisResult.total_findings} ${
+                          lastAnalysisResult.total_findings === 1 ? 'bug' : 'bugs'
+                        } detected across ${lastAnalysisResult.total_files_scanned} ${
+                          lastAnalysisResult.total_files_scanned === 1 ? 'file' : 'files'
+                        }.`}
+                </div>
+                {lastAnalysisResult.status === 'failed' && lastAnalysisResult.error_message && (
+                  <div>{lastAnalysisResult.error_message}</div>
+                )}
+                {lastAnalysisResult.status !== 'failed' &&
+                  (lastAnalysisResult.gemini_status === 'failed' ||
+                    lastAnalysisResult.gemini_status === 'unavailable') && (
+                    <div>
+                      Gemini analysis was unsuccessful (
+                      {lastAnalysisResult.error_message || lastAnalysisResult.gemini_status}).
+                      {lastAnalysisResult.total_findings > 0
+                        ? ' Static analysis findings are preserved.'
+                        : ' Static analysis found no bugs.'}
+                    </div>
+                  )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {scanResult && (
           <div className="alert alert-success" data-testid="scan-summary">
             <div className="alert-body">
@@ -274,8 +457,10 @@ export function CodeAnalysisView({
       <section className="card">
         <div className="card-header">
           <div className="card-title-group">
-            <h2 className="card-title">Analysis History ({analyses.length})</h2>
-            <p className="card-subtitle">Persistent CodeAnalysis runs stored in SQLite</p>
+            <h2 className="card-title">Analysis History ({visibleAnalyses.length})</h2>
+            <p className="card-subtitle">
+              Displays only analysis runs where bugs or errors were detected
+            </p>
           </div>
         </div>
 
@@ -284,17 +469,17 @@ export function CodeAnalysisView({
             <Loader2 size={20} className="spin" />
             <p className="empty-desc">Loading project analysis history...</p>
           </div>
-        ) : analyses.length === 0 ? (
+        ) : visibleAnalyses.length === 0 ? (
           <div className="empty-state">
-            <h3 className="empty-title">No Analyses Run Yet</h3>
+            <h3 className="empty-title">No Bugs Detected in History</h3>
             <p className="empty-desc">
-              Click &ldquo;Scan Project Files&rdquo; first, then &ldquo;Start Analysis&rdquo; to
-              detect bugs.
+              Clean analyses with zero findings are omitted from history. Run an analysis after
+              scanning files to inspect any detected issues.
             </p>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {analyses.map((run) => (
+            {visibleAnalyses.map((run) => (
               <div
                 key={run.id}
                 className="kv-item"
@@ -308,11 +493,14 @@ export function CodeAnalysisView({
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   <span className="kv-value">
-                    Analysis #{run.id} · {run.total_files_scanned} file(s) · {run.total_findings}{' '}
-                    finding(s)
+                    Analysis #{run.id} · {run.total_files_scanned}{' '}
+                    {run.total_files_scanned === 1 ? 'file' : 'files'} analyzed ·{' '}
+                    {run.total_findings} {run.total_findings === 1 ? 'finding' : 'findings'}{' '}
+                    detected
                   </span>
                   <span className="card-subtitle">
-                    Status: {run.status} | Gemini: {run.gemini_status}
+                    Scope: {run.trigger_source === 'selected_file' ? 'Selected Files' : 'Full Project'}{' '}
+                    | Status: {run.status} | Gemini: {run.gemini_status}
                     {run.error_message ? ` | Note: ${run.error_message}` : ''}
                   </span>
                 </div>

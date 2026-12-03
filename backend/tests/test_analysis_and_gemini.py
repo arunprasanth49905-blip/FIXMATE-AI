@@ -190,3 +190,235 @@ def test_analyze_project_endpoint_static_fallback_and_persistence(
     # Invalid project ID -> 404
     missing = client.post("/api/v1/projects/99999/analyze", json={"use_gemini": False})
     assert missing.status_code == 404
+
+
+def test_selected_file_and_project_scope_isolation_and_history(
+    client: TestClient, workspace_dir: Path
+) -> None:
+    proj_dir = workspace_dir / "scope_isolation_proj"
+    proj_dir.mkdir()
+    (proj_dir / "syntax_error_test.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (proj_dir / "syntax_error_test.js").write_text("function f() { return (1 + 2; }\n", encoding="utf-8")
+    (proj_dir / "clean.py").write_text("def ok(a: int) -> int:\n    return a + 1\n", encoding="utf-8")
+
+    proj = client.post(
+        "/api/v1/projects",
+        json={"name": "CodeEditor_Test01", "root_path": str(proj_dir)},
+    ).json()
+    pid = proj["id"]
+
+    client.post(f"/api/v1/projects/{pid}/scan-files")
+    files = {f["relative_path"]: f for f in client.get(f"/api/v1/projects/{pid}/files").json()}
+
+    # 1. Project-wide analysis includes findings from all eligible files
+    run_full_1 = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False})
+    assert run_full_1.status_code == 201
+    a_full_1 = run_full_1.json()
+    # Syntax errors in user code are valid findings, not analyzer failures -> completed
+    assert a_full_1["status"] == "completed"
+    assert a_full_1["total_files_scanned"] == 3
+    assert a_full_1["total_findings"] == 2
+    full_1_findings = client.get(f"/api/v1/analyses/{a_full_1['id']}/findings").json()
+    assert {f["relative_path"] for f in full_1_findings} == {
+        "syntax_error_test.py",
+        "syntax_error_test.js",
+    }
+    for f in full_1_findings:
+        assert f["analysis_id"] == a_full_1["id"]
+        assert f["project_id"] == pid
+        assert f["project_file_id"] == files[f["relative_path"]]["id"]
+
+    # 2. Selected-file analysis only analyzes the selected file (no findings from other files)
+    run_sel_js = client.post(
+        f"/api/v1/projects/{pid}/analyze",
+        json={"use_gemini": False, "file_ids": [files["syntax_error_test.js"]["id"]]},
+    )
+    assert run_sel_js.status_code == 201
+    a_sel_js = run_sel_js.json()
+    assert a_sel_js["trigger_source"] == "selected_file"
+    assert a_sel_js["total_files_scanned"] == 1
+    assert a_sel_js["total_findings"] == 1
+    sel_js_findings = client.get(f"/api/v1/analyses/{a_sel_js['id']}/findings").json()
+    assert len(sel_js_findings) == 1
+    assert sel_js_findings[0]["relative_path"] == "syntax_error_test.js"
+    assert sel_js_findings[0]["analysis_id"] == a_sel_js["id"]
+
+    # 3. Create a new file and analyze ONLY the new file -> no findings from previous files, history intact
+    new_file = client.post(
+        f"/api/v1/projects/{pid}/files/create",
+        json={"relative_path": "new_buggy.py", "content": "def g(x=[]):\n    return x\n"},
+    ).json()
+    run_new = client.post(
+        f"/api/v1/projects/{pid}/analyze",
+        json={"use_gemini": False, "file_ids": [new_file["id"]]},
+    )
+    assert run_new.status_code == 201
+    a_new = run_new.json()
+    assert a_new["total_files_scanned"] == 1
+    assert a_new["total_findings"] == 1
+    new_findings = client.get(f"/api/v1/analyses/{a_new['id']}/findings").json()
+    assert len(new_findings) == 1
+    assert new_findings[0]["relative_path"] == "new_buggy.py"
+    assert new_findings[0]["project_file_id"] == new_file["id"]
+    assert new_findings[0]["analysis_id"] == a_new["id"]
+
+    # 4. Repeated project-wide analysis re-detects legitimate findings & preserves all prior runs
+    run_full_2 = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False})
+    assert run_full_2.status_code == 201
+    a_full_2 = run_full_2.json()
+    assert a_full_2["total_files_scanned"] == 4
+    assert a_full_2["total_findings"] == 3
+    full_2_findings = client.get(f"/api/v1/analyses/{a_full_2['id']}/findings").json()
+    assert {f["relative_path"] for f in full_2_findings} == {
+        "syntax_error_test.py",
+        "syntax_error_test.js",
+        "new_buggy.py",
+    }
+
+    # Previous analysis records remain untouched
+    assert client.get(f"/api/v1/analyses/{a_full_1['id']}/findings").json() == full_1_findings
+    history = client.get(f"/api/v1/analyses?project_id={pid}").json()
+    assert len(history) == 4
+
+    # Invalid/empty file_ids rejected (400 INVALID_FILE_SCOPE)
+    empty_scope = client.post(
+        f"/api/v1/projects/{pid}/analyze",
+        json={"use_gemini": False, "file_ids": []},
+    )
+    assert empty_scope.status_code == 400
+    assert empty_scope.json()["error"]["code"] == "INVALID_FILE_SCOPE"
+
+    bad_scope = client.post(
+        f"/api/v1/projects/{pid}/analyze",
+        json={"use_gemini": False, "file_ids": [999999]},
+    )
+    assert bad_scope.status_code == 400
+    assert bad_scope.json()["error"]["code"] == "INVALID_FILE_SCOPE"
+
+
+def test_gemini_completion_and_failure_statuses_and_deduplication(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    proj_dir = ws / "gemini_status_proj"
+    proj_dir.mkdir()
+    (proj_dir / "syntax_err.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (proj_dir / "valid_bug.py").write_text("def f(x=[]):\n    return x\n", encoding="utf-8")
+
+    db_file = tmp_path / "gemini_status.db"
+    settings = Settings(
+        app_env="test",
+        database_url=f"sqlite:///{db_file.as_posix()}",
+        gemini_api_key="AIzaFakeKeyValueForTesting1234567890",
+        gemini_model="gemini-2.5-flash",
+        cors_origins=["http://localhost:5173"],
+        allowed_workspace_roots=[str(ws)],
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        proj = client.post(
+            "/api/v1/projects",
+            json={"name": "gemini-status-proj", "root_path": str(proj_dir)},
+        ).json()
+        pid = proj["id"]
+        client.post(f"/api/v1/projects/{pid}/scan-files")
+
+        # 1. Gemini succeeds (even with duplicate finding and syntax error in another file) -> status == "completed"
+        gemini_json = (
+            '[{"relative_path": "valid_bug.py", "title": "Mutable default argument", '
+            '"description": "Dup of static PY002", "severity": "medium", "category": "bug", "line_start": 1, "confidence": 0.9},'
+            '{"relative_path": "valid_bug.py", "title": "Mutable default argument", '
+            '"description": "Exact duplicate within same run", "severity": "medium", "category": "ai-review", "line_start": 1, "confidence": 0.9},'
+            '{"relative_path": "valid_bug.py", "title": "Additional AI observation", '
+            '"description": "Distinct finding on line 2", "severity": "low", "category": "style", "line_start": 2, "confidence": 0.8}]'
+        )
+        with patch.object(GeminiAnalysisService, "_call_gemini_sync", return_value=gemini_json):
+            ok_run = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": True})
+        assert ok_run.status_code == 201
+        ok_body = ok_run.json()
+        assert ok_body["status"] == "completed"
+        assert ok_body["gemini_status"] == "completed"
+        assert ok_body["error_message"] is None
+        # 1 syntax error + 1 static mutable-default + 2 distinct AI findings (1 duplicate AI item dropped)
+        assert ok_body["total_findings"] == 4
+
+        # 2. Gemini upstream error -> status == "partial", gemini_status == "failed", static findings preserved
+        with patch.object(
+            GeminiAnalysisService,
+            "_call_gemini_sync",
+            side_effect=RuntimeError("503 Service Unavailable"),
+        ):
+            fail_run = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": True})
+        assert fail_run.status_code == 201
+        fail_body = fail_run.json()
+        assert fail_body["status"] == "partial"
+        assert fail_body["gemini_status"] == "failed"
+        assert "upstream error" in (fail_body["error_message"] or "").lower()
+        # Static findings (syntax_err.py + valid_bug.py PY002) are still preserved
+        assert fail_body["total_findings"] == 2
+        fail_findings = client.get(f"/api/v1/analyses/{fail_body['id']}/findings").json()
+        assert len(fail_findings) == 2
+        assert all(f["detection_source"] == "Static Analysis" for f in fail_findings)
+
+
+def test_analysis_history_filtering_preserves_db_and_excludes_zero_findings(
+    client: TestClient, workspace_dir: Path
+) -> None:
+    proj_dir = workspace_dir / "history_filter_proj"
+    proj_dir.mkdir()
+    (proj_dir / "clean.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+
+    proj = client.post(
+        "/api/v1/projects",
+        json={"name": "history-filter-proj", "root_path": str(proj_dir)},
+    ).json()
+    pid = proj["id"]
+    client.post(f"/api/v1/projects/{pid}/scan-files")
+
+    # 1. Zero-finding analysis -> stored in DB, excluded from only_with_findings=true
+    clean_run = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False}).json()
+    assert clean_run["status"] == "completed"
+    assert clean_run["total_findings"] == 0
+    assert client.get(f"/api/v1/analyses/{clean_run['id']}/findings").json() == []
+    assert len(client.get(f"/api/v1/analyses?project_id={pid}").json()) == 1
+    assert client.get(f"/api/v1/analyses?project_id={pid}&only_with_findings=true").json() == []
+
+    # 2. Add a buggy file -> mixed project (1 clean + 1 buggy)
+    (proj_dir / "buggy.py").write_text("def bad(items=[]):\n    return items\n", encoding="utf-8")
+    client.post(f"/api/v1/projects/{pid}/scan-files")
+
+    run1 = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False}).json()
+    assert run1["total_files_scanned"] == 2
+    assert run1["total_findings"] == 1
+    run1_findings = client.get(f"/api/v1/analyses/{run1['id']}/findings").json()
+    assert [f["relative_path"] for f in run1_findings] == ["buggy.py"]
+
+    # 3. Repeated analysis with findings -> separate history entry preserved
+    run2 = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False}).json()
+    assert run2["id"] != run1["id"]
+    assert run2["total_findings"] == 1
+
+    # Visible history has only the 2 runs with findings; all 3 remain in DB
+    visible_history = client.get(
+        f"/api/v1/analyses?project_id={pid}&only_with_findings=true"
+    ).json()
+    assert [h["id"] for h in visible_history] == [run2["id"], run1["id"]]
+    assert len(client.get(f"/api/v1/analyses?project_id={pid}").json()) == 3
+
+    # 4. Infrastructure failure (unreadable binary-only file) -> status == "failed", excluded from visible history
+    bin_file = client.post(
+        f"/api/v1/projects/{pid}/files/create",
+        json={"relative_path": "broken.py", "content": "x = 1\n"},
+    ).json()
+    (proj_dir / "broken.py").write_bytes(b"\x00\x01\x02")
+    failed_run = client.post(
+        f"/api/v1/projects/{pid}/analyze",
+        json={"use_gemini": False, "file_ids": [bin_file["id"]]},
+    ).json()
+    assert failed_run["status"] == "failed"
+    assert failed_run["total_findings"] == 0
+    visible_after_fail = client.get(
+        f"/api/v1/analyses?project_id={pid}&only_with_findings=true"
+    ).json()
+    assert [h["id"] for h in visible_after_fail] == [run2["id"], run1["id"]]

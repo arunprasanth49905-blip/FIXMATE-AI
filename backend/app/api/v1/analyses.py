@@ -30,12 +30,15 @@ async def create_analysis(
 @router.get("", response_model=list[CodeAnalysisRead])
 async def list_analyses(
     project_id: Optional[int] = Query(default=None, gt=0),
+    only_with_findings: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> list[CodeAnalysisRead]:
-    """List code analyses, optionally filtered by project_id."""
+    """List code analyses, optionally filtered by project_id and non-zero findings."""
     return [
         CodeAnalysisRead.model_validate(a)
-        for a in DomainService.list_analyses(db, project_id=project_id)
+        for a in DomainService.list_analyses(
+            db, project_id=project_id, only_with_findings=only_with_findings
+        )
     ]
 
 

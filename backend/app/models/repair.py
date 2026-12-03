@@ -24,16 +24,56 @@ class Repair(Base):
     __table_args__ = (
         Index("ix_repairs_bug_finding_id", "bug_finding_id"),
         Index("ix_repairs_status", "status"),
+        Index("ix_repairs_project_id", "project_id"),
+        Index("ix_repairs_project_file_id", "project_file_id"),
+        Index("ix_repairs_analysis_id", "analysis_id"),
+        Index("ix_repairs_approval_status", "approval_status"),
+        Index("ix_repairs_application_status", "application_status"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     bug_finding_id: Mapped[int] = mapped_column(
         ForeignKey("bug_findings.id", ondelete="CASCADE"), nullable=False
     )
+    project_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=True
+    )
+    project_file_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("project_files.id", ondelete="SET NULL"), nullable=True
+    )
+    analysis_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("code_analyses.id", ondelete="SET NULL"), nullable=True
+    )
     summary: Mapped[str] = mapped_column(String(255), nullable=False)
     patch_diff: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="proposed")
     verified_by_tests: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    original_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    proposed_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    original_content_backup: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    proposed_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    explanation: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    expected_impact: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    potential_risks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    verification_recommendations: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    generation_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="generated"
+    )
+    approval_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="awaiting_approval"
+    )
+    application_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="not_applied"
+    )
+    verification_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="not_verified"
+    )
+    verification_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    applied_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    rolled_back_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )

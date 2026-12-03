@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiClientError, apiClient } from './api/client';
 import { BugDetectionView } from './components/BugDetectionView';
 import { CodeAnalysisView } from './components/CodeAnalysisView';
+import { CodeRepairsView } from './components/CodeRepairsView';
 import { ComingSoonView } from './components/ComingSoonView';
 import { DashboardView } from './components/DashboardView';
 import { ProjectsView } from './components/ProjectsView';
@@ -40,6 +41,11 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
   const [selectedAnalysisId, setSelectedAnalysisId] = useState<number | null>(null);
+  const [selectedRepairId, setSelectedRepairId] = useState<number | null>(null);
+  const [externalEditorTarget, setExternalEditorTarget] = useState<{
+    projectId: number;
+    fileId: number;
+  } | null>(null);
   const [hasUnsavedEditorChanges, setHasUnsavedEditorChanges] = useState(false);
   const projectsNavGuardRef = useRef<((label: string, proceed: () => void) => void) | null>(null);
 
@@ -203,6 +209,8 @@ export function App() {
               onRefreshProjects={loadDashboardData}
               onDirtyStateChange={setHasUnsavedEditorChanges}
               navigationGuardRef={projectsNavGuardRef}
+              externalOpenTarget={externalEditorTarget}
+              onExternalOpenHandled={() => setExternalEditorTarget(null)}
               onOpenCodeAnalysis={(projectId) => {
                 setSelectedProjectId(projectId);
                 setHasUnsavedEditorChanges(false);
@@ -239,6 +247,28 @@ export function App() {
               selectedAnalysisId={selectedAnalysisId}
               onSelectProject={setSelectedProjectId}
               onClearAnalysisFilter={() => setSelectedAnalysisId(null)}
+              onRepairGenerated={(repair) => {
+                setSelectedProjectId(repair.project_id);
+                setSelectedRepairId(repair.id);
+                setActiveSection('code-repairs');
+              }}
+            />
+          )}
+
+          {activeSection === 'code-repairs' && (
+            <CodeRepairsView
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              selectedRepairId={selectedRepairId}
+              hasUnsavedEditorChanges={hasUnsavedEditorChanges}
+              onSelectProject={setSelectedProjectId}
+              onSelectRepair={setSelectedRepairId}
+              onReturnToFindings={() => setActiveSection('bug-detection')}
+              onOpenInEditor={(projectId, fileId) => {
+                setExternalEditorTarget({ projectId, fileId });
+                setActiveSection('projects');
+              }}
+              onRepairMutated={() => void loadDashboardData()}
             />
           )}
 
@@ -250,6 +280,7 @@ export function App() {
             activeSection !== 'projects' &&
             activeSection !== 'code-analysis' &&
             activeSection !== 'bug-detection' &&
+            activeSection !== 'code-repairs' &&
             activeSection !== 'settings' && (
             <ComingSoonView
               moduleName={activeNav.label}

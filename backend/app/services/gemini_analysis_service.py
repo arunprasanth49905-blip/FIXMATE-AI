@@ -215,7 +215,7 @@ class GeminiAnalysisService:
             logger.warning("Malformed Gemini analysis JSON: %s", exc)
             return {}, "failed", "Gemini returned malformed JSON output; static findings preserved."
         except Exception as exc:
-            raw_msg = str(exc)
+            raw_msg = redact_secrets_from_source(str(exc))
             api_key = self._settings.gemini_api_key.strip()
             if api_key:
                 raw_msg = raw_msg.replace(api_key, "[REDACTED]")
@@ -224,7 +224,15 @@ class GeminiAnalysisService:
                 return {}, "failed", "Gemini API quota or rate limit exceeded."
             if "401" in lowered or "403" in lowered or "api_key_invalid" in lowered:
                 return {}, "failed", "Gemini API key was rejected."
+            if "404" in lowered or "not found" in lowered:
+                return {}, "failed", "Configured Gemini model was not found or is unavailable."
             if isinstance(exc, (ConnectionError, OSError)) or "network" in lowered or "connect" in lowered:
                 return {}, "failed", "Network error while contacting Gemini API."
             logger.warning("Gemini analysis failed: %s", raw_msg)
-            return {}, "failed", "Gemini analysis failed due to an upstream error."
+            detail = " ".join(raw_msg.split())[:160]
+            msg = (
+                f"Gemini analysis failed due to an upstream error ({type(exc).__name__}: {detail})."
+                if detail
+                else f"Gemini analysis failed due to an upstream error ({type(exc).__name__})."
+            )
+            return {}, "failed", msg

@@ -564,12 +564,34 @@ class DomainService:
         return analysis
 
     @staticmethod
-    def list_analyses(db: Session, project_id: Optional[int] = None) -> list[CodeAnalysis]:
+    def list_analyses(
+        db: Session,
+        project_id: Optional[int] = None,
+        only_with_findings: bool = False,
+    ) -> list[CodeAnalysis]:
         stmt = select(CodeAnalysis)
         if project_id is not None:
             stmt = stmt.where(CodeAnalysis.project_id == project_id)
         stmt = stmt.order_by(CodeAnalysis.created_at.desc(), CodeAnalysis.id.desc())
-        return list(db.scalars(stmt).all())
+        analyses = list(db.scalars(stmt).all())
+        if not analyses:
+            return []
+
+        # Compute exact finding counts from BugFinding rows associated with each analysis_id
+        analysis_ids = [a.id for a in analyses]
+        count_rows = db.execute(
+            select(BugFinding.analysis_id, func.count(BugFinding.id))
+            .where(BugFinding.analysis_id.in_(analysis_ids))
+            .group_by(BugFinding.analysis_id)
+        ).all()
+        counts_by_id = {aid: int(cnt) for aid, cnt in count_rows}
+
+        for analysis in analyses:
+            analysis.total_findings = counts_by_id.get(analysis.id, 0)
+
+        if only_with_findings:
+            return [a for a in analyses if a.total_findings > 0 and a.status != "failed"]
+        return analyses
 
     @staticmethod
     def get_analysis(db: Session, analysis_id: int) -> CodeAnalysis:

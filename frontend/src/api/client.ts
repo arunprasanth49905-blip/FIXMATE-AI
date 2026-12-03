@@ -16,6 +16,14 @@ import type {
   ProjectFileRead,
   ProjectRead,
   ProjectUpdate,
+  RepairApplyRequest,
+  RepairDecisionRequest,
+  RepairGenerateRequest,
+  RepairHistoryRead,
+  RepairPreviewResponse,
+  RepairRead,
+  RepairRollbackRequest,
+  RepairVerifyResponse,
   SystemInfoResponse,
 } from '../types/api';
 
@@ -144,10 +152,16 @@ export const apiClient = {
     }),
   deleteProjectFile: (projectId: number, fileId: number): Promise<void> =>
     requestJson<void>(`/projects/${projectId}/files/${fileId}`, { method: 'DELETE' }),
-  listAnalyses: (projectId?: number): Promise<CodeAnalysisRead[]> =>
-    requestJson<CodeAnalysisRead[]>(
-      projectId !== undefined ? `/analyses?project_id=${projectId}` : '/analyses'
-    ),
+  listAnalyses: (
+    projectId?: number,
+    options?: { onlyWithFindings?: boolean }
+  ): Promise<CodeAnalysisRead[]> => {
+    const params = new URLSearchParams();
+    if (projectId !== undefined) params.set('project_id', String(projectId));
+    if (options?.onlyWithFindings) params.set('only_with_findings', 'true');
+    const qs = params.toString();
+    return requestJson<CodeAnalysisRead[]>(qs ? `/analyses?${qs}` : '/analyses');
+  },
   listProjectFiles: (projectId: number): Promise<ProjectFileRead[]> =>
     requestJson<ProjectFileRead[]>(`/projects/${projectId}/files`),
   scanProjectFiles: (projectId: number): Promise<FileScanResponse> =>
@@ -164,4 +178,57 @@ export const apiClient = {
     requestJson<BugFindingRead[]>(`/analyses/${analysisId}/findings`),
   listProjectFindings: (projectId: number): Promise<BugFindingRead[]> =>
     requestJson<BugFindingRead[]>(`/projects/${projectId}/findings`),
+  generateRepair: (payload: RepairGenerateRequest): Promise<RepairRead> =>
+    requestJson<RepairRead>('/repairs/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listRepairs: (options?: {
+    projectId?: number;
+    fileId?: number;
+    findingId?: number;
+    approvalStatus?: string;
+    applicationStatus?: string;
+    verificationStatus?: string;
+  }): Promise<RepairRead[]> => {
+    const params = new URLSearchParams();
+    if (options?.projectId !== undefined) params.set('project_id', String(options.projectId));
+    if (options?.fileId !== undefined) params.set('file_id', String(options.fileId));
+    if (options?.findingId !== undefined) params.set('finding_id', String(options.findingId));
+    if (options?.approvalStatus) params.set('approval_status', options.approvalStatus);
+    if (options?.applicationStatus) params.set('application_status', options.applicationStatus);
+    if (options?.verificationStatus) params.set('verification_status', options.verificationStatus);
+    const qs = params.toString();
+    return requestJson<RepairRead[]>(qs ? `/repairs?${qs}` : '/repairs');
+  },
+  getRepair: (repairId: number): Promise<RepairRead> =>
+    requestJson<RepairRead>(`/repairs/${repairId}`),
+  getRepairPreview: (repairId: number): Promise<RepairPreviewResponse> =>
+    requestJson<RepairPreviewResponse>(`/repairs/${repairId}/preview`),
+  approveRepair: (repairId: number, payload?: RepairDecisionRequest): Promise<RepairRead> =>
+    requestJson<RepairRead>(`/repairs/${repairId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  rejectRepair: (repairId: number, payload?: RepairDecisionRequest): Promise<RepairRead> =>
+    requestJson<RepairRead>(`/repairs/${repairId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  applyRepair: (repairId: number, payload: RepairApplyRequest): Promise<RepairRead> =>
+    requestJson<RepairRead>(`/repairs/${repairId}/apply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyRepair: (repairId: number): Promise<RepairVerifyResponse> =>
+    requestJson<RepairVerifyResponse>(`/repairs/${repairId}/verify`, {
+      method: 'POST',
+    }),
+  rollbackRepair: (repairId: number, payload: RepairRollbackRequest): Promise<RepairRead> =>
+    requestJson<RepairRead>(`/repairs/${repairId}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listRepairHistory: (repairId: number): Promise<RepairHistoryRead[]> =>
+    requestJson<RepairHistoryRead[]>(`/repairs/${repairId}/history`),
 };

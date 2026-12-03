@@ -44,9 +44,30 @@ class CodeAnalysisService:
         cand_title = candidate.title.lower().strip()
         for item in existing:
             if item.line_start == candidate.line_start:
-                if item.title.lower().strip() == cand_title or item.category == candidate.category:
+                if item.title.lower().strip() == cand_title:
+                    return True
+                if (
+                    item.rule_id
+                    and candidate.rule_id
+                    and item.rule_id == candidate.rule_id
+                    and item.detection_source == candidate.detection_source
+                ):
+                    return True
+                if (
+                    item.detection_source != candidate.detection_source
+                    and item.category == candidate.category
+                    and item.line_start is not None
+                ):
                     return True
         return False
+
+    @classmethod
+    def _deduplicate_findings(cls, findings: list[DetectedFinding]) -> list[DetectedFinding]:
+        unique: list[DetectedFinding] = []
+        for item in findings:
+            if not cls._is_duplicate_finding(unique, item):
+                unique.append(item)
+        return unique
 
     async def analyze_project(
         self,
@@ -59,15 +80,31 @@ class CodeAnalysisService:
         project = DomainService.get_project(db, project_id)
         project_root = self._path_security.validate_project_root(project.root_path)
 
+        requested_ids: Optional[list[int]] = None
+        if file_ids is not None:
+            requested_ids = list(dict.fromkeys(file_ids))
+            if not requested_ids:
+                raise AppException(
+                    message="At least one file ID must be provided for selected-file analysis.",
+                    code="INVALID_FILE_SCOPE",
+                    status_code=400,
+                )
+
         stmt = select(ProjectFile).where(
             ProjectFile.project_id == project_id,
             ProjectFile.status == "active",
         )
-        if file_ids:
-            stmt = stmt.where(ProjectFile.id.in_(file_ids))
+        if requested_ids is not None:
+            stmt = stmt.where(ProjectFile.id.in_(requested_ids))
         stmt = stmt.order_by(ProjectFile.relative_path.asc())
 
         target_files = list(db.scalars(stmt).all())
+        if requested_ids is not None and len(target_files) != len(requested_ids):
+            raise AppException(
+                message="One or more selected files were not found or are not active in this project.",
+                code="INVALID_FILE_SCOPE",
+                status_code=400,
+            )
         if not target_files:
             raise AppException(
                 message="No active indexed source files found for this project. Run file discovery first.",
@@ -79,7 +116,7 @@ class CodeAnalysisService:
         total_bytes = 0
         files_for_gemini: list[tuple[str, str, str]] = []
         findings_by_file_id: dict[int, list[DetectedFinding]] = {}
-        file_errors: list[str] = []
+        operational_errors: list[str] = []
         files_scanned = 0
 
         for pf in target_files:
@@ -88,7 +125,7 @@ class CodeAnalysisService:
                 continue
 
             if total_bytes + pf.size_bytes > self._settings.max_analysis_total_bytes:
-                file_errors.append(
+                operational_errors.append(
                     f"Analysis byte limit ({self._settings.max_analysis_total_bytes} bytes) reached; remaining files skipped."
                 )
                 break
@@ -98,22 +135,20 @@ class CodeAnalysisService:
                     project_root, pf.relative_path, self._settings.max_file_size_bytes
                 )
                 if b"\x00" in raw_bytes:
-                    file_errors.append(f"{pf.relative_path}: Binary content skipped.")
+                    operational_errors.append(f"{pf.relative_path}: Binary content skipped.")
                     continue
                 source_code = raw_bytes.decode("utf-8")
             except (AppException, UnicodeDecodeError) as exc:
                 msg = exc.message if isinstance(exc, AppException) else "Invalid UTF-8 encoding."
-                file_errors.append(f"{pf.relative_path}: {msg}")
+                operational_errors.append(f"{pf.relative_path}: {msg}")
                 continue
 
             total_bytes += len(raw_bytes)
             files_scanned += 1
 
             static_findings, parse_failed = self._static.analyze_file(language, source_code)
-            findings_by_file_id[pf.id] = list(static_findings)
-            if parse_failed:
-                file_errors.append(f"{pf.relative_path}: Syntax parse error detected.")
-            else:
+            findings_by_file_id[pf.id] = self._deduplicate_findings(list(static_findings))
+            if not parse_failed:
                 files_for_gemini.append((pf.relative_path, language, source_code))
 
         # Run Gemini selectively after static analysis
@@ -136,23 +171,29 @@ class CodeAnalysisService:
         completed_at = datetime.now(timezone.utc)
         total_findings = sum(len(items) for items in findings_by_file_id.values())
 
-        has_partial_issue = bool(file_errors) or (
+        has_partial_issue = bool(operational_errors) or (
             use_gemini and gemini_status in ("failed", "unavailable")
         )
-        if files_scanned == 0 and file_errors:
+        if files_scanned == 0 and operational_errors:
             final_status = "failed"
         elif has_partial_issue:
             final_status = "partial"
         else:
             final_status = "completed"
 
-        combined_errors = list(file_errors)
+        combined_errors = list(operational_errors)
         if gemini_error:
             combined_errors.append(gemini_error)
         error_summary = "; ".join(combined_errors)[:2000] if combined_errors else None
 
+        scope_label = (
+            f"selected file(s): {', '.join(pf.relative_path for pf in target_files[:3])}"
+            + (f" (+{len(target_files) - 3} more)" if len(target_files) > 3 else "")
+            if requested_ids is not None
+            else "full project"
+        )
         summary_text = (
-            f"Scanned {files_scanned} file(s), found {total_findings} issue(s). "
+            f"Scope: {scope_label}. Scanned {files_scanned} file(s), found {total_findings} issue(s). "
             f"Gemini status: {gemini_status}."
         )
 
@@ -160,7 +201,7 @@ class CodeAnalysisService:
             analysis = CodeAnalysis(
                 project_id=project_id,
                 status=final_status,
-                trigger_source="manual",
+                trigger_source="selected_file" if requested_ids is not None else "manual",
                 gemini_status=gemini_status,
                 error_message=error_summary,
                 summary=summary_text,

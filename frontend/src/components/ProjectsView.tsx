@@ -49,6 +49,8 @@ interface ProjectsViewProps {
   onOpenBugDetection: (projectId: number) => void;
   onDirtyStateChange?: (hasUnsaved: boolean) => void;
   navigationGuardRef?: MutableRefObject<((label: string, proceed: () => void) => void) | null>;
+  externalOpenTarget?: { projectId: number; fileId: number } | null;
+  onExternalOpenHandled?: () => void;
 }
 
 const LANGUAGE_OPTIONS = ['Python', 'JavaScript', 'TypeScript', 'General'] as const;
@@ -88,6 +90,8 @@ export function ProjectsView({
   onOpenBugDetection,
   onDirtyStateChange,
   navigationGuardRef,
+  externalOpenTarget,
+  onExternalOpenHandled,
 }: ProjectsViewProps) {
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -194,6 +198,44 @@ export function ProjectsView({
       setActiveFileId(null);
     }
   }, [openedProjectId, loadWorkspaceFiles]);
+
+  useEffect(() => {
+    if (!externalOpenTarget) return;
+    if (openedProjectId !== externalOpenTarget.projectId) {
+      setOpenedProjectId(externalOpenTarget.projectId);
+      return;
+    }
+    const targetFile = workspaceFiles.find((f) => f.id === externalOpenTarget.fileId);
+    if (targetFile) {
+      onExternalOpenHandled?.();
+      void (async () => {
+        setLoadingEditorFile(true);
+        try {
+          const data = await apiClient.readProjectFileContent(
+            externalOpenTarget.projectId,
+            targetFile.id
+          );
+          setOpenTabs((prev) => {
+            const nextTab: EditorTabState = {
+              fileId: data.id,
+              relativePath: data.relative_path,
+              language: data.language,
+              content: data.content,
+              savedContent: data.content,
+              sha256Hash: data.sha256_hash,
+            };
+            const exists = prev.some((t) => t.fileId === data.id);
+            return exists
+              ? prev.map((t) => (t.fileId === data.id ? nextTab : t))
+              : [...prev, nextTab];
+          });
+          setActiveFileId(data.id);
+        } finally {
+          setLoadingEditorFile(false);
+        }
+      })();
+    }
+  }, [externalOpenTarget, openedProjectId, workspaceFiles, onExternalOpenHandled]);
 
   const filteredAndSortedProjects = useMemo(() => {
     const query = appliedSearch.trim().toLowerCase();

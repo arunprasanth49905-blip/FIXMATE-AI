@@ -223,6 +223,100 @@ export interface BugFindingRead {
   created_at: string;
 }
 
+export interface RepairRead {
+  id: number;
+  bug_finding_id: number;
+  project_id: number | null;
+  project_name: string | null;
+  project_file_id: number | null;
+  relative_path: string | null;
+  language: string | null;
+  analysis_id: number | null;
+  finding_title: string | null;
+  finding_severity: string | null;
+  finding_rule_id: string | null;
+  finding_line_start: number | null;
+  summary: string;
+  patch_diff: string | null;
+  status: string;
+  verified_by_tests: boolean;
+  original_sha256: string | null;
+  proposed_sha256: string | null;
+  explanation: string | null;
+  expected_impact: string | null;
+  potential_risks: string | null;
+  verification_recommendations: string | null;
+  generation_status: string;
+  approval_status: 'awaiting_approval' | 'approved' | 'rejected' | string;
+  application_status: 'not_applied' | 'applying' | 'applied' | 'apply_failed' | 'rolled_back' | string;
+  verification_status: 'not_verified' | 'passed' | 'failed' | 'inconclusive' | string;
+  verification_summary: string | null;
+  error_message: string | null;
+  applied_at: string | null;
+  rolled_back_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepairGenerateRequest {
+  project_id: number;
+  file_id: number;
+  analysis_id: number;
+  finding_id: number;
+  expected_sha256?: string | null;
+}
+
+export interface RepairDecisionRequest {
+  notes?: string | null;
+}
+
+export interface RepairApplyRequest {
+  expected_original_sha256: string;
+}
+
+export interface RepairRollbackRequest {
+  expected_current_sha256: string;
+  notes?: string | null;
+}
+
+export interface RepairPreviewResponse {
+  repair: RepairRead;
+  original_content: string;
+  proposed_content: string;
+  unified_diff: string;
+  added_lines: number;
+  removed_lines: number;
+}
+
+export interface DetectedFindingBrief {
+  rule_id: string | null;
+  title: string;
+  description: string;
+  severity: string;
+  category: string;
+  line_start: number | null;
+  detection_source: string;
+}
+
+export interface RepairVerifyResponse {
+  repair: RepairRead;
+  verification_status: 'passed' | 'failed' | 'inconclusive';
+  target_finding_resolved: boolean;
+  remaining_findings_count: number;
+  findings: DetectedFindingBrief[];
+  summary: string;
+}
+
+export interface RepairHistoryRead {
+  id: number;
+  repair_id: number;
+  action: string;
+  previous_status: string | null;
+  new_status: string;
+  notes: string | null;
+  created_at: string;
+}
+
 export interface DashboardOverviewResponse {
   total_projects: number;
   total_analyses: number;

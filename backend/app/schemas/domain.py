@@ -185,12 +185,98 @@ class RepairRead(BaseModel):
 
     id: int
     bug_finding_id: int
+    project_id: Optional[int] = None
+    project_name: Optional[str] = None
+    project_file_id: Optional[int] = None
+    relative_path: Optional[str] = None
+    language: Optional[str] = None
+    analysis_id: Optional[int] = None
+    finding_title: Optional[str] = None
+    finding_severity: Optional[str] = None
+    finding_rule_id: Optional[str] = None
+    finding_line_start: Optional[int] = None
     summary: str
     patch_diff: Optional[str]
     status: str
     verified_by_tests: bool
+    original_sha256: Optional[str] = None
+    proposed_sha256: Optional[str] = None
+    explanation: Optional[str] = None
+    expected_impact: Optional[str] = None
+    potential_risks: Optional[str] = None
+    verification_recommendations: Optional[str] = None
+    generation_status: str = "generated"
+    approval_status: str = "awaiting_approval"
+    application_status: str = "not_applied"
+    verification_status: str = "not_verified"
+    verification_summary: Optional[str] = None
+    error_message: Optional[str] = None
+    applied_at: Optional[datetime] = None
+    rolled_back_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class RepairGenerateRequest(BaseModel):
+    project_id: int = Field(gt=0)
+    file_id: int = Field(gt=0)
+    analysis_id: int = Field(gt=0)
+    finding_id: int = Field(gt=0)
+    expected_sha256: Optional[str] = Field(
+        default=None,
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-fA-F]{64}$",
+    )
+
+
+class RepairDecisionRequest(BaseModel):
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class RepairApplyRequest(BaseModel):
+    expected_original_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-fA-F]{64}$",
+    )
+
+
+class RepairRollbackRequest(BaseModel):
+    expected_current_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-fA-F]{64}$",
+    )
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class RepairPreviewResponse(BaseModel):
+    repair: RepairRead
+    original_content: str
+    proposed_content: str
+    unified_diff: str
+    added_lines: int
+    removed_lines: int
+
+
+class DetectedFindingBrief(BaseModel):
+    rule_id: Optional[str] = None
+    title: str
+    description: str
+    severity: str
+    category: str
+    line_start: Optional[int] = None
+    detection_source: str
+
+
+class RepairVerifyResponse(BaseModel):
+    repair: RepairRead
+    verification_status: Literal["passed", "failed", "inconclusive"]
+    target_finding_resolved: bool
+    remaining_findings_count: int
+    findings: list[DetectedFindingBrief]
+    summary: str
 
 
 class RepairHistoryRead(BaseModel):

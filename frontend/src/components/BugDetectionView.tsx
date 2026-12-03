@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, Bug, Loader2, RefreshCw, Search } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, Bug, Loader2, RefreshCw, Search, Wrench } from 'lucide-react';
 import { ApiClientError, apiClient } from '../api/client';
-import type { BugFindingRead, ProjectRead } from '../types/api';
+import type { BugFindingRead, ProjectRead, RepairRead } from '../types/api';
 
 interface BugDetectionViewProps {
   projects: ProjectRead[];
@@ -9,6 +9,7 @@ interface BugDetectionViewProps {
   selectedAnalysisId: number | null;
   onSelectProject: (projectId: number | null) => void;
   onClearAnalysisFilter: () => void;
+  onRepairGenerated?: (repair: RepairRead) => void;
 }
 
 const SEVERITY_BADGE_CLASS: Record<string, string> = {
@@ -25,10 +26,13 @@ export function BugDetectionView({
   selectedAnalysisId,
   onSelectProject,
   onClearAnalysisFilter,
+  onRepairGenerated,
 }: BugDetectionViewProps) {
   const [findings, setFindings] = useState<BugFindingRead[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [generatingFindingId, setGeneratingFindingId] = useState<number | null>(null);
+  const [repairGenError, setRepairGenError] = useState<string | null>(null);
 
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
@@ -37,27 +41,43 @@ export function BugDetectionView({
   const [activeFindingId, setActiveFindingId] = useState<number | null>(null);
 
   const activeProjectId = selectedProjectId ?? projects[0]?.id ?? null;
+  const loadRequestIdRef = useRef(0);
 
   const loadFindings = useCallback(async () => {
+    const requestId = ++loadRequestIdRef.current;
     if (selectedAnalysisId === null && activeProjectId === null) {
       setFindings([]);
+      setActiveFindingId(null);
       return;
     }
     setLoading(true);
     setError(null);
+    setFindings([]);
+    setActiveFindingId(null);
     try {
       const data =
         selectedAnalysisId !== null
           ? await apiClient.listAnalysisFindings(selectedAnalysisId)
           : await apiClient.listProjectFindings(activeProjectId!);
+      if (requestId !== loadRequestIdRef.current) return;
       setFindings(data);
       setActiveFindingId(data[0]?.id ?? null);
     } catch (err) {
+      if (requestId !== loadRequestIdRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Failed to load bug findings.');
       setFindings([]);
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestIdRef.current) {
+        setLoading(false);
+      }
     }
+  }, [activeProjectId, selectedAnalysisId]);
+
+  useEffect(() => {
+    setFileFilter('all');
+    setSeverityFilter('all');
+    setLanguageFilter('all');
+    setSearchQuery('');
   }, [activeProjectId, selectedAnalysisId]);
 
   useEffect(() => {
@@ -147,7 +167,9 @@ export function BugDetectionView({
               <span>Bug Detection Findings</span>
             </h2>
             <p className="card-subtitle">
-              Static analysis and Gemini AI findings persisted in SQLite
+              {selectedAnalysisId !== null
+                ? `Showing findings for Analysis #${selectedAnalysisId} only`
+                : 'Showing aggregated findings across all analyses for this project'}
             </p>
           </div>
 
@@ -397,6 +419,65 @@ export function BugDetectionView({
                     </span>
                   </div>
                 )}
+
+                {repairGenError && (
+                  <div className="alert alert-danger" role="alert">
+                    <div className="alert-body">
+                      <AlertCircle size={16} />
+                      <span>{repairGenError}</span>
+                    </div>
+                  </div>
+                )}
+
+                {selectedFinding.project_id !== null &&
+                  selectedFinding.project_file_id !== null &&
+                  onRepairGenerated && (
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={generatingFindingId !== null}
+                        onClick={async () => {
+                          if (
+                            selectedFinding.project_id === null ||
+                            selectedFinding.project_file_id === null
+                          ) {
+                            return;
+                          }
+                          setGeneratingFindingId(selectedFinding.id);
+                          setRepairGenError(null);
+                          try {
+                            const repair = await apiClient.generateRepair({
+                              project_id: selectedFinding.project_id,
+                              file_id: selectedFinding.project_file_id,
+                              analysis_id: selectedFinding.analysis_id,
+                              finding_id: selectedFinding.id,
+                            });
+                            onRepairGenerated(repair);
+                          } catch (err) {
+                            setRepairGenError(
+                              err instanceof ApiClientError
+                                ? err.message
+                                : 'Failed to generate AI repair.'
+                            );
+                          } finally {
+                            setGeneratingFindingId(null);
+                          }
+                        }}
+                      >
+                        {generatingFindingId === selectedFinding.id ? (
+                          <Loader2 size={14} className="spin" />
+                        ) : (
+                          <Wrench size={14} />
+                        )}
+                        <span>
+                          {generatingFindingId === selectedFinding.id
+                            ? 'Generating Repair...'
+                            : 'Generate AI Repair'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
               </div>
             )}
           </section>

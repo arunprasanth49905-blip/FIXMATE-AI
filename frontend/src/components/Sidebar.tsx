@@ -19,7 +19,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'projects', label: 'Projects', phase: 1 },
   { id: 'code-analysis', label: 'Code Analysis', phase: 1 },
   { id: 'bug-detection', label: 'Bug Detection', phase: 1 },
-  { id: 'code-repairs', label: 'Code Repairs', phase: 2 },
+  { id: 'code-repairs', label: 'Code Repairs', phase: 1 },
   { id: 'analytics', label: 'Analytics', phase: 2 },
   { id: 'history', label: 'History', phase: 2 },
   { id: 'settings', label: 'Settings', phase: 1 },

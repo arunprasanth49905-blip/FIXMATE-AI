@@ -34,6 +34,9 @@ import type {
   HealthResponse,
   ProjectFileRead,
   ProjectRead,
+  RepairPreviewResponse,
+  RepairRead,
+  RepairVerifyResponse,
   SystemInfoResponse,
 } from '../types/api';
 
@@ -62,6 +65,16 @@ vi.mock('../api/client', async () => {
       analyzeProject: vi.fn(),
       listAnalysisFindings: vi.fn(),
       listProjectFindings: vi.fn(),
+      generateRepair: vi.fn(),
+      listRepairs: vi.fn(),
+      getRepair: vi.fn(),
+      getRepairPreview: vi.fn(),
+      approveRepair: vi.fn(),
+      rejectRepair: vi.fn(),
+      applyRepair: vi.fn(),
+      verifyRepair: vi.fn(),
+      rollbackRepair: vi.fn(),
+      listRepairHistory: vi.fn(),
     },
   };
 });
@@ -420,7 +433,7 @@ describe('FIXMATE AI Dashboard', () => {
       expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
     });
 
-    await userEvent.click(screen.getByRole('button', { name: /code repairs/i }));
+    await userEvent.click(screen.getByRole('button', { name: /analytics/i }));
     expect(screen.getByText('Coming Soon — Phase 2')).toBeInTheDocument();
   });
 
@@ -1004,5 +1017,485 @@ describe('FIXMATE AI Dashboard', () => {
     await waitFor(() => {
       expect(screen.getByText('Backend & System Health')).toBeInTheDocument();
     });
+  });
+
+  it('supports selected-file analysis scope, independent Analysis History, and isolated View Findings', async () => {
+    const project: ProjectRead = {
+      id: 1,
+      name: 'CodeEditor_Test01',
+      root_path: 'D:/FIXMATE-AI/workspaces/CodeEditor_Test01',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 2,
+      created_at: '2026-12-03T12:00:00Z',
+      updated_at: '2026-12-03T12:00:00Z',
+    };
+    const file1: ProjectFileRead = {
+      id: 10,
+      project_id: 1,
+      relative_path: 'syntax_error_test.py',
+      file_name: 'syntax_error_test.py',
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 20,
+      sha256_hash: '1'.repeat(64),
+      last_modified_at: '2026-12-03T12:00:00Z',
+      indexed_at: '2026-12-03T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-03T12:00:00Z',
+    };
+    const file2: ProjectFileRead = {
+      ...file1,
+      id: 20,
+      relative_path: 'new_file.py',
+      file_name: 'new_file.py',
+    };
+
+    const runFull: CodeAnalysisRead = {
+      id: 101,
+      project_id: 1,
+      status: 'completed',
+      trigger_source: 'manual',
+      gemini_status: 'completed',
+      error_message: null,
+      summary: 'Scope: full project. Scanned 2 file(s), found 1 issue(s). Gemini status: completed.',
+      total_files_scanned: 2,
+      total_findings: 1,
+      started_at: '2026-12-03T12:01:00Z',
+      completed_at: '2026-12-03T12:01:02Z',
+      created_at: '2026-12-03T12:01:02Z',
+    };
+    const runSelected: CodeAnalysisRead = {
+      id: 102,
+      project_id: 1,
+      status: 'completed',
+      trigger_source: 'selected_file',
+      gemini_status: 'completed',
+      error_message: null,
+      summary: 'Scope: selected file(s): new_file.py. Scanned 1 file(s), found 1 issue(s). Gemini status: completed.',
+      total_files_scanned: 1,
+      total_findings: 1,
+      started_at: '2026-12-03T12:02:00Z',
+      completed_at: '2026-12-03T12:02:01Z',
+      created_at: '2026-12-03T12:02:01Z',
+    };
+
+    const selectedFinding: BugFindingRead = {
+      id: 502,
+      analysis_id: 102,
+      project_id: 1,
+      project_file_id: 20,
+      relative_path: 'new_file.py',
+      language: 'Python',
+      title: 'Mutable default argument in function',
+      description: 'Default list is shared across calls.',
+      severity: 'medium',
+      category: 'bug',
+      rule_id: 'PY002',
+      detection_source: 'Static Analysis',
+      suggested_resolution: 'Use None as default.',
+      line_start: 1,
+      line_end: 1,
+      column_number: 1,
+      status: 'open',
+      confidence: 0.95,
+      created_at: '2026-12-03T12:02:01Z',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([project]);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([file1, file2]);
+    vi.mocked(apiClient.listAnalyses)
+      .mockResolvedValueOnce([runFull])
+      .mockResolvedValueOnce([runSelected, runFull]);
+    vi.mocked(apiClient.analyzeProject).mockResolvedValueOnce(runSelected);
+    vi.mocked(apiClient.listAnalysisFindings).mockResolvedValueOnce([selectedFinding]);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^code analysis$/i }));
+    await screen.findByText(/Analysis #101/i);
+
+    // Switch to Selected Files scope and choose only new_file.py
+    await userEvent.click(screen.getByRole('radio', { name: /selected files/i }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /new_file\.py/i }));
+    await userEvent.click(screen.getByRole('button', { name: /start analysis/i }));
+
+    await waitFor(() => {
+      expect(apiClient.analyzeProject).toHaveBeenCalledWith(1, {
+        use_gemini: true,
+        file_ids: [20],
+      });
+    });
+
+    // Both independent runs appear in Analysis History
+    expect(
+      await screen.findByText(/Analysis #102 · 1 file analyzed · 1 finding detected/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Scope: Selected Files/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Analysis #101 · 2 files analyzed · 1 finding detected/i)
+    ).toBeInTheDocument();
+
+    // View Findings for Analysis #102 shows only Analysis #102 findings
+    const viewButtons = screen.getAllByRole('button', { name: /view findings/i });
+    await userEvent.click(viewButtons[0]);
+
+    await waitFor(() => {
+      expect(apiClient.listAnalysisFindings).toHaveBeenCalledWith(102);
+    });
+    expect(await screen.findByText('Mutable default argument in function')).toBeInTheDocument();
+    expect(screen.getByText(/Showing findings for Analysis #102 only/i)).toBeInTheDocument();
+  });
+
+  it('hides zero-finding analyses from history, handles failures, and resets stale state on project switch', async () => {
+    const projA: ProjectRead = {
+      id: 1,
+      name: 'CleanRepo',
+      root_path: 'D:/FIXMATE-AI/workspaces/CleanRepo',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 1,
+      created_at: '2026-12-03T12:00:00Z',
+      updated_at: '2026-12-03T12:00:00Z',
+    };
+    const projB: ProjectRead = {
+      ...projA,
+      id: 2,
+      name: 'MixedRepo',
+      root_path: 'D:/FIXMATE-AI/workspaces/MixedRepo',
+      file_count: 3,
+    };
+    const fileA: ProjectFileRead = {
+      id: 11,
+      project_id: 1,
+      relative_path: 'clean.py',
+      file_name: 'clean.py',
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 20,
+      sha256_hash: '1'.repeat(64),
+      last_modified_at: '2026-12-03T12:00:00Z',
+      indexed_at: '2026-12-03T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-03T12:00:00Z',
+    };
+    const fileB: ProjectFileRead = {
+      ...fileA,
+      id: 21,
+      project_id: 2,
+      relative_path: 'buggy.py',
+      file_name: 'buggy.py',
+    };
+
+    const cleanRun: CodeAnalysisRead = {
+      id: 201,
+      project_id: 1,
+      status: 'completed',
+      trigger_source: 'manual',
+      gemini_status: 'completed',
+      error_message: null,
+      summary: 'Clean',
+      total_files_scanned: 1,
+      total_findings: 0,
+      started_at: '2026-12-03T12:00:00Z',
+      completed_at: '2026-12-03T12:00:01Z',
+      created_at: '2026-12-03T12:00:01Z',
+    };
+    const failedRun: CodeAnalysisRead = {
+      ...cleanRun,
+      id: 202,
+      project_id: 1,
+      status: 'failed',
+      error_message: 'Binary content skipped.',
+      total_files_scanned: 0,
+      total_findings: 0,
+    };
+    const mixedPartialRun: CodeAnalysisRead = {
+      id: 203,
+      project_id: 2,
+      status: 'partial',
+      trigger_source: 'manual',
+      gemini_status: 'failed',
+      error_message: 'Gemini API quota or rate limit exceeded.',
+      summary: 'Mixed',
+      total_files_scanned: 3,
+      total_findings: 2,
+      started_at: '2026-12-03T12:05:00Z',
+      completed_at: '2026-12-03T12:05:02Z',
+      created_at: '2026-12-03T12:05:02Z',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([projA, projB]);
+    vi.mocked(apiClient.listProjectFiles)
+      .mockResolvedValueOnce([fileA])
+      .mockResolvedValueOnce([fileA])
+      .mockResolvedValueOnce([fileA])
+      .mockResolvedValueOnce([fileB])
+      .mockResolvedValueOnce([fileB]);
+    vi.mocked(apiClient.listAnalyses)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([mixedPartialRun]);
+    vi.mocked(apiClient.analyzeProject)
+      .mockResolvedValueOnce(cleanRun)
+      .mockResolvedValueOnce(failedRun)
+      .mockResolvedValueOnce(mixedPartialRun);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^code analysis$/i }));
+
+    // 1. Clean analysis -> shows clean message, nothing in Analysis History, no View Findings button
+    await userEvent.click(await screen.findByRole('button', { name: /start analysis/i }));
+    expect(await screen.findByText(/No bugs detected\. Your code looks good\./i)).toBeInTheDocument();
+    expect(screen.getByText('Analysis History (0)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /view findings/i })).not.toBeInTheDocument();
+
+    // 2. Failed analysis -> shows failure alert, NOT clean message
+    await userEvent.click(screen.getByRole('button', { name: /start analysis/i }));
+    expect(await screen.findByText(/Analysis failed\./i)).toBeInTheDocument();
+    expect(screen.queryByText(/No bugs detected\. Your code looks good\./i)).not.toBeInTheDocument();
+    expect(screen.getByText('Analysis History (0)')).toBeInTheDocument();
+
+    // 3. Switch to Project B -> resets stale result, runs analysis with Gemini failure + static findings
+    await userEvent.selectOptions(screen.getByLabelText(/^project$/i), '2');
+    expect(screen.queryByTestId('analysis-result')).not.toBeInTheDocument();
+
+    await userEvent.click(await screen.findByRole('button', { name: /start analysis/i }));
+    expect(
+      await screen.findByText(/Analysis completed\. 2 bugs detected across 3 files\./i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Gemini analysis was unsuccessful/i)).toBeInTheDocument();
+    expect(screen.getByText('Analysis History (1)')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Analysis #203 · 3 files analyzed · 2 findings detected/i)
+    ).toBeInTheDocument();
+  });
+
+  it('supports Phase 4 AI Repair workflow: generate, preview diff, approve, apply, verify, rollback, and reject', async () => {
+    const project: ProjectRead = {
+      id: 1,
+      name: 'RepairUIProj',
+      root_path: 'D:/FIXMATE-AI/workspaces/RepairUIProj',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 1,
+      created_at: '2026-12-03T12:00:00Z',
+      updated_at: '2026-12-03T12:00:00Z',
+    };
+    const file1: ProjectFileRead = {
+      id: 10,
+      project_id: 1,
+      relative_path: 'app.py',
+      file_name: 'app.py',
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 30,
+      sha256_hash: 'a'.repeat(64),
+      last_modified_at: '2026-12-03T12:00:00Z',
+      indexed_at: '2026-12-03T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-03T12:00:00Z',
+    };
+    const finding: BugFindingRead = {
+      id: 77,
+      analysis_id: 10,
+      project_id: 1,
+      project_file_id: 10,
+      relative_path: 'app.py',
+      language: 'Python',
+      title: 'Mutable default argument',
+      description: 'Default list shared across calls.',
+      severity: 'medium',
+      category: 'bug',
+      rule_id: 'PY004',
+      detection_source: 'Static Analysis',
+      suggested_resolution: 'Use None default.',
+      line_start: 1,
+      line_end: 1,
+      column_number: 1,
+      status: 'open',
+      confidence: 0.95,
+      created_at: '2026-12-03T12:00:00Z',
+    };
+    const baseRepair: RepairRead = {
+      id: 301,
+      bug_finding_id: 77,
+      project_id: 1,
+      project_name: 'RepairUIProj',
+      project_file_id: 10,
+      relative_path: 'app.py',
+      language: 'Python',
+      analysis_id: 10,
+      finding_title: 'Mutable default argument',
+      finding_severity: 'medium',
+      finding_rule_id: 'PY004',
+      finding_line_start: 1,
+      summary: 'Replace mutable list default with None',
+      patch_diff: '--- a/app.py\n+++ b/app.py\n-def f(x=[]):\n+def f(x=None):',
+      status: 'proposed',
+      verified_by_tests: false,
+      original_sha256: 'a'.repeat(64),
+      proposed_sha256: 'b'.repeat(64),
+      explanation: 'Initialize list inside function body.',
+      expected_impact: 'Prevents shared state.',
+      potential_risks: 'Low risk.',
+      verification_recommendations: 'Run static verification.',
+      generation_status: 'generated',
+      approval_status: 'awaiting_approval',
+      application_status: 'not_applied',
+      verification_status: 'not_verified',
+      verification_summary: null,
+      error_message: null,
+      applied_at: null,
+      rolled_back_at: null,
+      created_at: '2026-12-03T12:01:00Z',
+      updated_at: '2026-12-03T12:01:00Z',
+    };
+    const approvedRepair: RepairRead = {
+      ...baseRepair,
+      status: 'approved',
+      approval_status: 'approved',
+    };
+    const appliedRepair: RepairRead = {
+      ...approvedRepair,
+      status: 'applied',
+      application_status: 'applied',
+      applied_at: '2026-12-03T12:02:00Z',
+    };
+    const verifiedRepair: RepairRead = {
+      ...appliedRepair,
+      verified_by_tests: true,
+      verification_status: 'passed',
+      verification_summary: 'Verification passed: target finding no longer detected.',
+    };
+    const rolledBackRepair: RepairRead = {
+      ...verifiedRepair,
+      status: 'reverted',
+      application_status: 'rolled_back',
+      verified_by_tests: false,
+      rolled_back_at: '2026-12-03T12:03:00Z',
+    };
+
+    const makePreview = (repair: RepairRead): RepairPreviewResponse => ({
+      repair,
+      original_content: 'def f(x=[]):\n    return x\n',
+      proposed_content: 'def f(x=None):\n    return x or []\n',
+      unified_diff: '--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-def f(x=[]):\n+def f(x=None):',
+      added_lines: 1,
+      removed_lines: 1,
+    });
+    const verifyRes: RepairVerifyResponse = {
+      repair: verifiedRepair,
+      verification_status: 'passed',
+      target_finding_resolved: true,
+      remaining_findings_count: 0,
+      findings: [],
+      summary: 'Verification passed: target finding no longer detected.',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([project]);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([file1]);
+    vi.mocked(apiClient.listProjectFindings).mockResolvedValue([finding]);
+    vi.mocked(apiClient.generateRepair)
+      .mockRejectedValueOnce(new ApiClientError('Gemini unavailable', 503, 'GEMINI_UNAVAILABLE'))
+      .mockResolvedValueOnce(baseRepair);
+    vi.mocked(apiClient.listRepairs)
+      .mockResolvedValueOnce([baseRepair])
+      .mockResolvedValueOnce([approvedRepair])
+      .mockResolvedValueOnce([appliedRepair])
+      .mockResolvedValueOnce([verifiedRepair])
+      .mockResolvedValueOnce([rolledBackRepair]);
+    vi.mocked(apiClient.getRepairPreview)
+      .mockResolvedValueOnce(makePreview(baseRepair))
+      .mockResolvedValueOnce(makePreview(approvedRepair))
+      .mockResolvedValueOnce(makePreview(appliedRepair))
+      .mockResolvedValueOnce(makePreview(verifiedRepair))
+      .mockResolvedValueOnce(makePreview(rolledBackRepair));
+    vi.mocked(apiClient.listRepairHistory).mockResolvedValue([
+      {
+        id: 1,
+        repair_id: 301,
+        action: 'generated',
+        previous_status: null,
+        new_status: 'proposed',
+        notes: 'AI repair generated.',
+        created_at: '2026-12-03T12:01:00Z',
+      },
+    ]);
+    vi.mocked(apiClient.approveRepair).mockResolvedValueOnce(approvedRepair);
+    vi.mocked(apiClient.applyRepair).mockResolvedValueOnce(appliedRepair);
+    vi.mocked(apiClient.verifyRepair).mockResolvedValueOnce(verifyRes);
+    vi.mocked(apiClient.rollbackRepair).mockResolvedValueOnce(rolledBackRepair);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    // Navigate to Bug Detection -> Generate AI Repair -> first fails, second succeeds
+    await userEvent.click(screen.getByRole('button', { name: /^bug detection$/i }));
+    const genBtn = await screen.findByRole('button', { name: /generate ai repair/i });
+    await userEvent.click(genBtn);
+    expect(await screen.findByText(/Gemini unavailable/i)).toBeInTheDocument();
+
+    await userEvent.click(genBtn);
+    expect(await screen.findByText(/AI-Assisted Code Repairs/i)).toBeInTheDocument();
+    expect(await screen.findByTestId('repair-unified-diff')).toHaveTextContent('-def f(x=[]):');
+
+    // Toggle Original vs Proposed preview
+    await userEvent.click(screen.getByRole('button', { name: /original vs proposed/i }));
+    expect(screen.getByTestId('repair-original-code')).toHaveTextContent('def f(x=[]):');
+    expect(screen.getByTestId('repair-proposed-code')).toHaveTextContent('def f(x=None):');
+
+    // Approve with confirmation
+    await userEvent.click(screen.getByRole('button', { name: /approve repair/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
+    expect(await screen.findByText(/Repair #301 approved/i)).toBeInTheDocument();
+
+    // Apply with confirmation
+    await userEvent.click(await screen.findByRole('button', { name: /apply repair/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
+    expect(await screen.findByText(/atomically applied/i)).toBeInTheDocument();
+
+    // Verify repair
+    await userEvent.click(await screen.findByRole('button', { name: /verify repair/i }));
+    expect(await screen.findByTestId('repair-verification-result')).toHaveTextContent(
+      /Verification passed/i
+    );
+
+    // Rollback with confirmation
+    await userEvent.click(await screen.findByRole('button', { name: /rollback repair/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
+    expect(await screen.findByText(/Repair #301 rolled back/i)).toBeInTheDocument();
   });
 });
