@@ -404,6 +404,10 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 for kw in expr.keywords:
                     _expr_reads(kw.value, assigned)
                 return
+            if isinstance(expr, ast.NamedExpr):
+                _expr_reads(expr.value, assigned)
+                assigned.add(expr.target.id)
+                return
             if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
                 if (
                     expr.id in local_vars
@@ -432,8 +436,31 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                     assigned.add(sub.id)
 
-        def _walk_block(stmts: list[ast.stmt], assigned: set[str]) -> tuple[set[str], bool]:
+        def _pure_test_key(test: ast.AST) -> Optional[tuple[str, frozenset[str]]]:
+            names: set[str] = set()
+            for sub in ast.walk(test):
+                if isinstance(sub, ast.Call):
+                    return None
+                if isinstance(sub, ast.Name):
+                    names.add(sub.id)
+            return ast.dump(test, include_attributes=False), frozenset(names)
+
+        def _walk_block(
+            stmts: list[ast.stmt],
+            assigned: set[str],
+            guarded: Optional[dict[str, tuple[str, frozenset[str]]]] = None,
+        ) -> tuple[set[str], bool]:
             cur = set(assigned)
+            cur_guarded: dict[str, tuple[str, frozenset[str]]] = dict(guarded or {})
+
+            def _invalidate_guarded(bound_names: set[str]) -> None:
+                if not cur_guarded or not bound_names:
+                    return
+                for gvar in [
+                    k for k, (_tk, deps) in cur_guarded.items() if k in bound_names or (deps & bound_names)
+                ]:
+                    cur_guarded.pop(gvar, None)
+
             for stmt in stmts:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     cur.add(stmt.name)
@@ -447,12 +474,16 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     return cur, True
                 if isinstance(stmt, ast.Assign):
                     _expr_reads(stmt.value, cur)
+                    before = set(cur)
                     for t in stmt.targets:
                         _bind_target(t, cur)
+                    _invalidate_guarded(cur - before | {t.id for t in stmt.targets if isinstance(t, ast.Name)})
                 elif isinstance(stmt, ast.AnnAssign):
                     _expr_reads(stmt.value, cur)
                     if stmt.value is not None:
                         _bind_target(stmt.target, cur)
+                        if isinstance(stmt.target, ast.Name):
+                            _invalidate_guarded({stmt.target.id})
                 elif isinstance(stmt, ast.AugAssign):
                     _expr_reads(stmt.value, cur)
                     if isinstance(stmt.target, ast.Name) and stmt.target.id in local_vars and stmt.target.id not in cur and stmt.target.id not in reported:
@@ -468,6 +499,8 @@ class _PythonASTVisitor(ast.NodeVisitor):
                             suggested_resolution=f"Initialize '{stmt.target.id}' before augmented assignment.",
                         )
                     _bind_target(stmt.target, cur)
+                    if isinstance(stmt.target, ast.Name):
+                        _invalidate_guarded({stmt.target.id})
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     _expr_reads(stmt.iter, cur)
                     loop_cur = set(cur)
@@ -481,13 +514,18 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     for item in stmt.items:
                         _expr_reads(item.context_expr, cur)
                         _bind_target(item.optional_vars, cur)
-                    cur, body_term = _walk_block(stmt.body, cur)
+                    cur, body_term = _walk_block(stmt.body, cur, cur_guarded)
                     if body_term:
                         return cur, True
                 elif isinstance(stmt, ast.If):
                     _expr_reads(stmt.test, cur)
-                    then_set, then_term = _walk_block(stmt.body, cur)
-                    else_set, else_term = _walk_block(stmt.orelse, cur)
+                    test_info = _pure_test_key(stmt.test)
+                    then_seed = set(cur)
+                    if test_info is not None:
+                        t_dump, _ = test_info
+                        then_seed |= {gv for gv, (gdk, _) in cur_guarded.items() if gdk == t_dump}
+                    then_set, then_term = _walk_block(stmt.body, then_seed, cur_guarded)
+                    else_set, else_term = _walk_block(stmt.orelse, cur, cur_guarded)
                     if then_term and else_term:
                         return cur, True
                     if then_term:
@@ -495,17 +533,20 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     elif else_term:
                         cur = then_set
                     else:
+                        if not stmt.orelse and test_info is not None:
+                            for new_var in then_set - cur:
+                                cur_guarded[new_var] = test_info
                         cur = then_set & else_set
                 elif isinstance(stmt, ast.While):
                     _expr_reads(stmt.test, cur)
                     _walk_block(stmt.body, cur)
                     _walk_block(stmt.orelse, cur)
                 elif isinstance(stmt, ast.Try):
-                    body_set, body_term = _walk_block(stmt.body, cur)
+                    body_set, body_term = _walk_block(stmt.body, cur, cur_guarded)
                     surviving: list[set[str]] = []
                     if not body_term:
                         if stmt.orelse:
-                            or_set, or_term = _walk_block(stmt.orelse, body_set)
+                            or_set, or_term = _walk_block(stmt.orelse, body_set, cur_guarded)
                             if not or_term:
                                 surviving.append(or_set)
                         else:
@@ -514,7 +555,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
                         h_assigned = set(cur)
                         if h.name:
                             h_assigned.add(h.name)
-                        h_set, h_term = _walk_block(h.body, h_assigned)
+                        h_set, h_term = _walk_block(h.body, h_assigned, cur_guarded)
                         if not h_term:
                             surviving.append(h_set)
                     if surviving:
@@ -522,7 +563,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
                         for s in surviving[1:]:
                             merged &= s
                         cur = merged
-                    cur, fin_term = _walk_block(stmt.finalbody, cur)
+                    cur, fin_term = _walk_block(stmt.finalbody, cur, cur_guarded)
                     if (not surviving and not stmt.finalbody) or fin_term:
                         return cur, True
                 elif isinstance(stmt, ast.Import):

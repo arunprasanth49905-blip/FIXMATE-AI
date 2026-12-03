@@ -342,6 +342,14 @@ class ProjectGraphService:
                         if isinstance(sub, ast.Call):
                             decorator_call_ids.add(id(sub))
 
+        # Map ast.Call node id -> enclosing class name for `self.method(...)` checks
+        self_class_by_call: dict[int, str] = {}
+        for cls_node in mod_idx.parsed_tree.body:
+            if isinstance(cls_node, ast.ClassDef) and cls_node.name in class_defs:
+                for sub in ast.walk(cls_node):
+                    if isinstance(sub, ast.Call):
+                        self_class_by_call[id(sub)] = cls_node.name
+
         for node in ast.walk(mod_idx.parsed_tree):
             if not isinstance(node, ast.Call) or id(node) in decorator_call_ids:
                 continue
@@ -370,6 +378,12 @@ class ProjectGraphService:
                     )
                 elif recv in instance_types:
                     c_mod, c_name = instance_types[recv]
+                    sig = _lookup_class_method(
+                        c_mod, c_name, node.func.attr, allow_instance=True
+                    )
+                elif recv == "self" and id(node) in self_class_by_call:
+                    c_name = self_class_by_call[id(node)]
+                    c_mod, _ = class_defs[c_name]
                     sig = _lookup_class_method(
                         c_mod, c_name, node.func.attr, allow_instance=True
                     )
