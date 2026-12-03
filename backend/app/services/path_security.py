@@ -1,7 +1,9 @@
 """Centralized filesystem security service for Phase 3 workspace & file access."""
 
 import os
+import re
 import stat
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
@@ -82,6 +84,13 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".jsx": "JavaScript",
     ".ts": "TypeScript",
     ".tsx": "TypeScript",
+}
+
+MANAGED_FILE_LANGUAGES: dict[str, str] = {
+    **SUPPORTED_EXTENSIONS,
+    ".md": "Markdown",
+    ".txt": "Text",
+    ".json": "JSON",
 }
 
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -506,3 +515,139 @@ class PathSecurityService:
     def get_supported_language(rel_path: str) -> Optional[str]:
         suffix = PurePosixPath(rel_path.replace("\\", "/")).suffix.lower()
         return SUPPORTED_EXTENSIONS.get(suffix)
+
+    @staticmethod
+    def get_managed_file_language(rel_path: str) -> Optional[str]:
+        suffix = PurePosixPath(rel_path.replace("\\", "/")).suffix.lower()
+        return MANAGED_FILE_LANGUAGES.get(suffix)
+
+    def create_managed_workspace(self, project_name: str) -> Path:
+        """Create an isolated, unique managed directory inside the primary workspace root."""
+        self.ensure_default_workspace()
+        roots = self.get_validated_workspace_roots()
+        base_root = roots[0]
+
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", project_name.strip()).strip("-").lower()[:40]
+        if not slug:
+            slug = "project"
+
+        for _ in range(5):
+            dir_name = f"{slug}-{uuid.uuid4().hex[:8]}"
+            candidate = base_root / dir_name
+            if not candidate.exists():
+                candidate.mkdir(parents=False, exist_ok=False)
+                return self.validate_project_root(str(candidate))
+
+        raise AppException(
+            message="Failed to allocate a unique managed workspace directory.",
+            code="WORKSPACE_ALLOCATION_FAILED",
+            status_code=500,
+        )
+
+    def safe_write_new_file(
+        self,
+        project_root: Path,
+        relative_path: str,
+        content_bytes: bytes,
+        max_bytes: int,
+    ) -> Path:
+        """Safely create a new file inside a validated project_root without overwriting."""
+        safe_root = self.validate_project_root(str(project_root))
+        safe_rel = self.validate_relative_path(relative_path)
+
+        if self.is_protected_file(safe_rel):
+            raise AppException(
+                message="Creating protected or sensitive files is forbidden.",
+                code="PROTECTED_PATH_FORBIDDEN",
+                status_code=403,
+            )
+
+        if self.get_managed_file_language(safe_rel) is None:
+            raise AppException(
+                message="Unsupported file extension. Allowed: .py, .js, .jsx, .ts, .tsx, .md, .txt, .json.",
+                code="UNSUPPORTED_FILE_TYPE",
+                status_code=400,
+            )
+
+        if len(content_bytes) > max_bytes:
+            raise AppException(
+                message=f"File exceeds maximum allowed size of {max_bytes} bytes.",
+                code="FILE_TOO_LARGE",
+                status_code=400,
+            )
+
+        if b"\x00" in content_bytes:
+            raise AppException(
+                message="Binary content (null bytes) is not permitted.",
+                code="BINARY_FILE_FORBIDDEN",
+                status_code=400,
+            )
+
+        try:
+            content_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AppException(
+                message="File content must be valid UTF-8 text.",
+                code="INVALID_ENCODING",
+                status_code=400,
+            ) from exc
+
+        posix = PurePosixPath(safe_rel)
+        current = safe_root
+        for parent_part in posix.parts[:-1]:
+            if parent_part.lower() in EXCLUDED_DIRS:
+                raise AppException(
+                    message="Creating files inside excluded directories is forbidden.",
+                    code="PROTECTED_PATH_FORBIDDEN",
+                    status_code=403,
+                )
+            current = current / parent_part
+            if current.exists():
+                if is_symlink_or_reparse_point(current) or not current.is_dir():
+                    raise AppException(
+                        message="Invalid or symlinked parent directory in project.",
+                        code="SYMLINK_FORBIDDEN",
+                        status_code=403,
+                    )
+            else:
+                current.mkdir(parents=False, exist_ok=True)
+                if is_symlink_or_reparse_point(current):
+                    raise AppException(
+                        message="Symbolic links and junctions are not permitted.",
+                        code="SYMLINK_FORBIDDEN",
+                        status_code=403,
+                    )
+
+        target = current / posix.name
+        if target.exists() or is_symlink_or_reparse_point(target):
+            raise AppException(
+                message=f"File '{safe_rel}' already exists.",
+                code="FILE_ALREADY_EXISTS",
+                status_code=409,
+            )
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(target, flags, 0o644)
+        except FileExistsError as exc:
+            raise AppException(
+                message=f"File '{safe_rel}' already exists.",
+                code="FILE_ALREADY_EXISTS",
+                status_code=409,
+            ) from exc
+        except OSError as exc:
+            raise AppException(
+                message="Failed to create file in managed workspace.",
+                code="FILE_WRITE_ERROR",
+                status_code=500,
+            ) from exc
+
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(content_bytes)
+        finally:
+            if fd != -1:
+                os.close(fd)
+
+        return Path(os.path.realpath(target))

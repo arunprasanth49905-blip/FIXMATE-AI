@@ -28,9 +28,14 @@ vi.mock('../api/client', async () => {
       getSystemOverview: vi.fn(),
       listProjects: vi.fn(),
       createProject: vi.fn(),
+      updateProject: vi.fn(),
       deleteProject: vi.fn(),
       listAnalyses: vi.fn(),
       listProjectFiles: vi.fn(),
+      createManagedFile: vi.fn(),
+      uploadManagedFiles: vi.fn(),
+      readProjectFileContent: vi.fn(),
+      deleteProjectFile: vi.fn(),
       scanProjectFiles: vi.fn(),
       analyzeProject: vi.fn(),
       listAnalysisFindings: vi.fn(),
@@ -193,17 +198,33 @@ describe('FIXMATE AI Dashboard', () => {
     expect(apiClient.testAIConnection).toHaveBeenCalledTimes(1);
   });
 
-  it('navigates to Projects and registers a new project via API', async () => {
+  it('navigates to Projects Directory, creates project without Root Path, and manages files', async () => {
     const createdProject: ProjectRead = {
       id: 1,
       name: 'demo-repo',
-      root_path: 'D:/repos/demo-repo',
+      root_path: 'D:/FIXMATE-AI/workspaces/demo-repo-12345678',
       repository_url: null,
       language: 'Python',
-      description: null,
+      description: 'Demo managed repo',
       status: 'active',
+      file_count: 0,
       created_at: '2026-12-02T12:00:00Z',
       updated_at: '2026-12-02T12:00:00Z',
+    };
+    const createdFile: ProjectFileRead = {
+      id: 11,
+      project_id: 1,
+      relative_path: 'main.py',
+      file_name: 'main.py',
+      extension: '.py',
+      language: 'Python',
+      size_bytes: 16,
+      sha256_hash: 'b'.repeat(64),
+      last_modified_at: '2026-12-02T12:00:00Z',
+      indexed_at: '2026-12-02T12:00:00Z',
+      status: 'active',
+      last_analyzed_at: null,
+      created_at: '2026-12-02T12:00:00Z',
     };
 
     vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
@@ -212,6 +233,8 @@ describe('FIXMATE AI Dashboard', () => {
     vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
     vi.mocked(apiClient.listProjects).mockResolvedValue([]);
     vi.mocked(apiClient.createProject).mockResolvedValue(createdProject);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([]);
+    vi.mocked(apiClient.createManagedFile).mockResolvedValue(createdFile);
 
     render(<App />);
 
@@ -220,15 +243,40 @@ describe('FIXMATE AI Dashboard', () => {
     });
 
     await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
-    await userEvent.type(screen.getByLabelText(/project name/i), 'demo-repo');
-    await userEvent.type(screen.getByLabelText(/root path/i), 'D:/repos/demo-repo');
+    expect(screen.getByText('Projects Directory')).toBeInTheDocument();
 
+    // Open New Project modal and verify Root Path is NOT present
+    await userEvent.click(screen.getByRole('button', { name: /\+ new project/i }));
+    expect(screen.queryByText(/root path/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /browse/i })).not.toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText(/project name/i), 'demo-repo');
     vi.mocked(apiClient.listProjects).mockResolvedValue([createdProject]);
-    await userEvent.click(screen.getByRole('button', { name: /register project/i }));
+    await userEvent.click(screen.getByRole('button', { name: /^create project$/i }));
 
     await waitFor(() => {
-      expect(apiClient.createProject).toHaveBeenCalledTimes(1);
+      expect(apiClient.createProject).toHaveBeenCalledWith({
+        name: 'demo-repo',
+        description: null,
+        language: 'Python',
+      });
       expect(screen.getByText('demo-repo')).toBeInTheDocument();
+    });
+
+    // Open project workspace and create a new file
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /new file/i }));
+    await userEvent.type(screen.getByLabelText(/file name/i), 'main.py');
+
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([createdFile]);
+    await userEvent.click(screen.getByRole('button', { name: /^create file$/i }));
+
+    await waitFor(() => {
+      expect(apiClient.createManagedFile).toHaveBeenCalledWith(1, {
+        relative_path: 'main.py',
+        content: '',
+      });
+      expect(screen.getByText('main.py')).toBeInTheDocument();
     });
   });
 
@@ -258,6 +306,7 @@ describe('FIXMATE AI Dashboard', () => {
       language: 'Python',
       description: null,
       status: 'active',
+      file_count: 1,
       created_at: '2026-12-02T12:00:00Z',
       updated_at: '2026-12-02T12:00:00Z',
     };
@@ -389,5 +438,76 @@ describe('FIXMATE AI Dashboard', () => {
 
     await userEvent.selectOptions(screen.getByLabelText(/filter by severity/i), 'critical');
     expect(screen.getByText('Findings (1)')).toBeInTheDocument();
+  });
+
+  it('supports Projects Directory search, sorting, and file upload', async () => {
+    const pAlpha: ProjectRead = {
+      id: 1,
+      name: 'Alpha API',
+      root_path: 'D:/FIXMATE-AI/workspaces/alpha',
+      repository_url: null,
+      language: 'Python',
+      description: 'Backend API',
+      status: 'active',
+      file_count: 2,
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-02T10:00:00Z',
+    };
+    const pZebra: ProjectRead = {
+      id: 2,
+      name: 'Zebra UI',
+      root_path: 'D:/FIXMATE-AI/workspaces/zebra',
+      repository_url: null,
+      language: 'General',
+      description: 'Frontend app',
+      status: 'active',
+      file_count: 0,
+      created_at: '2026-12-02T10:00:00Z',
+      updated_at: '2026-12-01T10:00:00Z',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([pAlpha, pZebra]);
+    vi.mocked(apiClient.listProjectFiles).mockResolvedValue([]);
+    vi.mocked(apiClient.uploadManagedFiles).mockResolvedValue({
+      project_id: 1,
+      uploaded_count: 1,
+      skipped_count: 0,
+      files: [],
+      errors: [],
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^projects$/i }));
+    expect(screen.getByText('Alpha API')).toBeInTheDocument();
+    expect(screen.getByText('Zebra UI')).toBeInTheDocument();
+
+    // Sort Name (Z-A)
+    await userEvent.selectOptions(screen.getByLabelText(/sort projects/i), 'name_desc');
+    const headings = screen.getAllByRole('heading', { level: 3 });
+    expect(headings[0]).toHaveTextContent('Zebra UI');
+
+    // Search
+    await userEvent.type(screen.getByLabelText(/search projects/i), 'Alpha');
+    expect(screen.getByText('Alpha API')).toBeInTheDocument();
+    expect(screen.queryByText('Zebra UI')).not.toBeInTheDocument();
+
+    // Open Alpha API and upload a file
+    await userEvent.click(screen.getByRole('button', { name: /^open$/i }));
+    const uploadInput = screen.getByTestId('upload-files-input') as HTMLInputElement;
+    const file = new File(['print("hi")'], 'hello.py', { type: 'text/plain' });
+    await userEvent.upload(uploadInput, file);
+
+    await waitFor(() => {
+      expect(apiClient.uploadManagedFiles).toHaveBeenCalledTimes(1);
+    });
   });
 });

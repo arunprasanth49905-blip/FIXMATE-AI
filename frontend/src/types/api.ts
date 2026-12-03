@@ -92,16 +92,55 @@ export interface ProjectRead {
   language: string | null;
   description: string | null;
   status: string;
+  file_count: number;
   created_at: string;
   updated_at: string;
 }
 
 export interface ProjectCreate {
   name: string;
-  root_path: string;
+  root_path?: string | null;
   repository_url?: string | null;
   language?: string | null;
   description?: string | null;
+}
+
+export interface ProjectUpdate {
+  name?: string;
+  language?: string | null;
+  description?: string | null;
+  status?: 'active' | 'archived';
+}
+
+export interface ManagedFileCreateRequest {
+  relative_path: string;
+  content: string;
+}
+
+export interface UploadedFileItem {
+  relative_path: string;
+  content: string;
+}
+
+export interface FileUploadRequest {
+  files: UploadedFileItem[];
+}
+
+export interface FileUploadResponse {
+  project_id: number;
+  uploaded_count: number;
+  skipped_count: number;
+  files: ProjectFileRead[];
+  errors: string[];
+}
+
+export interface FileContentResponse {
+  id: number;
+  project_id: number;
+  relative_path: string;
+  language: string | null;
+  size_bytes: number;
+  content: string;
 }
 
 export interface CodeAnalysisRead {

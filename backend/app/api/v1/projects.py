@@ -10,7 +10,11 @@ from app.schemas.domain import (
     AnalyzeProjectRequest,
     BugFindingRead,
     CodeAnalysisRead,
+    FileContentResponse,
     FileScanResponse,
+    FileUploadRequest,
+    FileUploadResponse,
+    ManagedFileCreateRequest,
     ProjectCreate,
     ProjectFileCreate,
     ProjectFileRead,
@@ -28,23 +32,24 @@ router = APIRouter(prefix="/projects", tags=["Projects"])
 async def create_project(
     payload: ProjectCreate, request: Request, db: Session = Depends(get_db)
 ) -> ProjectRead:
-    """Register a new project in SQLite after validating workspace boundaries."""
+    """Register a new project in SQLite with an automatic or validated workspace."""
     project = DomainService.create_project(
         db, payload, path_security=request.app.state.path_security
     )
-    return ProjectRead.model_validate(project)
+    return DomainService.serialize_project(db, project)
 
 
 @router.get("", response_model=list[ProjectRead])
 async def list_projects(db: Session = Depends(get_db)) -> list[ProjectRead]:
-    """List all registered projects."""
-    return [ProjectRead.model_validate(p) for p in DomainService.list_projects(db)]
+    """List all registered projects with active file counts."""
+    return DomainService.list_projects_with_counts(db)
 
 
 @router.get("/{project_id}", response_model=ProjectRead)
 async def get_project(project_id: int, db: Session = Depends(get_db)) -> ProjectRead:
     """Retrieve a single project by ID."""
-    return ProjectRead.model_validate(DomainService.get_project(db, project_id))
+    project = DomainService.get_project(db, project_id)
+    return DomainService.serialize_project(db, project)
 
 
 @router.patch("/{project_id}", response_model=ProjectRead)
@@ -52,7 +57,8 @@ async def update_project(
     project_id: int, payload: ProjectUpdate, db: Session = Depends(get_db)
 ) -> ProjectRead:
     """Update project metadata or status."""
-    return ProjectRead.model_validate(DomainService.update_project(db, project_id, payload))
+    project = DomainService.update_project(db, project_id, payload)
+    return DomainService.serialize_project(db, project)
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -83,11 +89,96 @@ async def register_project_file(
 async def list_project_files(
     project_id: int, db: Session = Depends(get_db)
 ) -> list[ProjectFileRead]:
-    """List registered source-file metadata for a project."""
+    """List active registered source-file metadata for a project."""
     return [
         ProjectFileRead.model_validate(pf)
         for pf in DomainService.list_project_files(db, project_id)
     ]
+
+
+@router.post(
+    "/{project_id}/files/create",
+    response_model=ProjectFileRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_managed_file(
+    project_id: int,
+    payload: ManagedFileCreateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> ProjectFileRead:
+    """Create a new source file inside the project's managed workspace."""
+    pf = DomainService.create_managed_file(
+        db,
+        project_id,
+        payload,
+        settings=request.app.state.settings,
+        path_security=request.app.state.path_security,
+    )
+    return ProjectFileRead.model_validate(pf)
+
+
+@router.post(
+    "/{project_id}/files/upload",
+    response_model=FileUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_managed_files(
+    project_id: int,
+    payload: FileUploadRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> FileUploadResponse:
+    """Upload validated source files into the project's managed workspace."""
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit():
+        max_http_bytes = request.app.state.settings.max_upload_total_bytes * 2
+        if int(content_length) > max_http_bytes:
+            from app.core.exceptions import AppException
+
+            raise AppException(
+                message="Upload request payload exceeds maximum allowed size.",
+                code="PAYLOAD_TOO_LARGE",
+                status_code=413,
+            )
+
+    return DomainService.upload_managed_files(
+        db,
+        project_id,
+        payload,
+        settings=request.app.state.settings,
+        path_security=request.app.state.path_security,
+    )
+
+
+@router.get("/{project_id}/files/{file_id}/content", response_model=FileContentResponse)
+async def read_project_file_content(
+    project_id: int,
+    file_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> FileContentResponse:
+    """Read UTF-8 content of an active file in the project's managed workspace."""
+    return DomainService.read_project_file_content(
+        db,
+        project_id,
+        file_id,
+        settings=request.app.state.settings,
+        path_security=request.app.state.path_security,
+    )
+
+
+@router.delete("/{project_id}/files/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project_file(
+    project_id: int,
+    file_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> None:
+    """Delete a managed file from the project workspace."""
+    DomainService.delete_project_file(
+        db, project_id, file_id, path_security=request.app.state.path_security
+    )
 
 
 @router.post("/{project_id}/scan-files", response_model=FileScanResponse)

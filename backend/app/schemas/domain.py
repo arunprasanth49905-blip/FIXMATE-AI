@@ -15,7 +15,7 @@ RepairStatus = Literal["proposed", "approved", "applied", "rejected", "reverted"
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=150)
-    root_path: str = Field(min_length=1, max_length=512)
+    root_path: Optional[str] = Field(default=None, max_length=512)
     repository_url: Optional[str] = Field(default=None, max_length=512)
     language: Optional[str] = Field(default=None, max_length=64)
     description: Optional[str] = Field(default=None, max_length=2000)
@@ -39,6 +39,7 @@ class ProjectRead(BaseModel):
     language: Optional[str]
     description: Optional[str]
     status: str
+    file_count: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -210,3 +211,34 @@ class DashboardOverviewResponse(BaseModel):
     total_open_findings: int = Field(ge=0)
     total_repairs: int = Field(ge=0)
     recent_analyses: list[CodeAnalysisRead]
+
+
+class ManagedFileCreateRequest(BaseModel):
+    relative_path: str = Field(min_length=1, max_length=512)
+    content: str = Field(default="", max_length=1024 * 1024)
+
+
+class UploadedFileItem(BaseModel):
+    relative_path: str = Field(min_length=1, max_length=512)
+    content: str = Field(default="", max_length=1024 * 1024)
+
+
+class FileUploadRequest(BaseModel):
+    files: list[UploadedFileItem] = Field(min_length=1, max_length=200)
+
+
+class FileUploadResponse(BaseModel):
+    project_id: int
+    uploaded_count: int = Field(ge=0)
+    skipped_count: int = Field(ge=0)
+    files: list[ProjectFileRead]
+    errors: list[str] = Field(default_factory=list)
+
+
+class FileContentResponse(BaseModel):
+    id: int
+    project_id: int
+    relative_path: str
+    language: Optional[str]
+    size_bytes: int
+    content: str

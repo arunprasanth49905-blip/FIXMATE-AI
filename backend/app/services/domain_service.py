@@ -1,12 +1,16 @@
 """Database-backed service layer for Phase 2 domain entities."""
 
 from datetime import datetime, timezone
+import hashlib
+import shutil
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings
 from app.core.exceptions import AppException
 from app.models.bug_finding import BugFinding
 from app.models.code_analysis import CodeAnalysis
@@ -21,8 +25,14 @@ from app.schemas.domain import (
     CodeAnalysisCreate,
     CodeAnalysisUpdate,
     DashboardOverviewResponse,
+    FileContentResponse,
+    FileUploadRequest,
+    FileUploadResponse,
+    ManagedFileCreateRequest,
     ProjectCreate,
     ProjectFileCreate,
+    ProjectFileRead,
+    ProjectRead,
     ProjectUpdate,
     RepairCreate,
     RepairUpdate,
@@ -58,9 +68,23 @@ class DomainService:
         payload: ProjectCreate,
         path_security: Optional[PathSecurityService] = None,
     ) -> Project:
-        root_path_value = payload.root_path.strip()
-        if path_security is not None:
-            canonical_root = path_security.validate_project_root(root_path_value)
+        raw_root = payload.root_path.strip() if payload.root_path else ""
+        created_managed_dir: Optional[Path] = None
+        if raw_root:
+            if path_security is not None:
+                canonical_root = path_security.validate_project_root(raw_root)
+                root_path_value = str(canonical_root)
+            else:
+                root_path_value = raw_root
+        else:
+            if path_security is None:
+                raise AppException(
+                    message="PathSecurityService is required to allocate a managed workspace.",
+                    code="WORKSPACE_NOT_CONFIGURED",
+                    status_code=500,
+                )
+            canonical_root = path_security.create_managed_workspace(payload.name)
+            created_managed_dir = canonical_root
             root_path_value = str(canonical_root)
 
         project = Project(
@@ -71,12 +95,65 @@ class DomainService:
             description=payload.description,
         )
         db.add(project)
-        _commit_or_raise(
-            db,
-            duplicate_message="A project with this name or root_path already exists.",
-        )
+        try:
+            _commit_or_raise(
+                db,
+                duplicate_message="A project with this name or root_path already exists.",
+            )
+        except Exception:
+            if created_managed_dir is not None and created_managed_dir.exists():
+                shutil.rmtree(created_managed_dir, ignore_errors=True)
+            raise
         db.refresh(project)
         return project
+
+    @staticmethod
+    def serialize_project(db: Session, project: Project) -> ProjectRead:
+        file_count = (
+            db.scalar(
+                select(func.count())
+                .select_from(ProjectFile)
+                .where(ProjectFile.project_id == project.id, ProjectFile.status == "active")
+            )
+            or 0
+        )
+        return ProjectRead(
+            id=project.id,
+            name=project.name,
+            root_path=project.root_path,
+            repository_url=project.repository_url,
+            language=project.language,
+            description=project.description,
+            status=project.status,
+            file_count=file_count,
+            created_at=project.created_at,
+            updated_at=project.updated_at,
+        )
+
+    @staticmethod
+    def list_projects_with_counts(db: Session) -> list[ProjectRead]:
+        projects = DomainService.list_projects(db)
+        counts_rows = db.execute(
+            select(ProjectFile.project_id, func.count())
+            .where(ProjectFile.status == "active")
+            .group_by(ProjectFile.project_id)
+        ).all()
+        counts_map = {pid: cnt for pid, cnt in counts_rows}
+        return [
+            ProjectRead(
+                id=p.id,
+                name=p.name,
+                root_path=p.root_path,
+                repository_url=p.repository_url,
+                language=p.language,
+                description=p.description,
+                status=p.status,
+                file_count=counts_map.get(p.id, 0),
+                created_at=p.created_at,
+                updated_at=p.updated_at,
+            )
+            for p in projects
+        ]
 
     @staticmethod
     def list_projects(db: Session) -> list[Project]:
@@ -159,6 +236,232 @@ class DomainService:
             .order_by(ProjectFile.relative_path.asc())
         )
         return list(db.scalars(stmt).all())
+
+    @staticmethod
+    def _upsert_managed_file_record(
+        db: Session,
+        project_id: int,
+        rel_path: str,
+        raw_bytes: bytes,
+        path_security: PathSecurityService,
+    ) -> ProjectFile:
+        now = datetime.now(timezone.utc)
+        posix = PurePosixPath(rel_path)
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        language = path_security.get_managed_file_language(rel_path)
+
+        existing = db.scalar(
+            select(ProjectFile).where(
+                ProjectFile.project_id == project_id,
+                ProjectFile.relative_path == rel_path,
+            )
+        )
+        if existing is not None:
+            existing.file_name = posix.name
+            existing.extension = posix.suffix.lower()
+            existing.language = language
+            existing.size_bytes = len(raw_bytes)
+            existing.sha256_hash = sha256
+            existing.last_modified_at = now
+            existing.indexed_at = now
+            existing.status = "active"
+            return existing
+
+        pf = ProjectFile(
+            project_id=project_id,
+            relative_path=rel_path,
+            file_name=posix.name,
+            extension=posix.suffix.lower(),
+            language=language,
+            size_bytes=len(raw_bytes),
+            sha256_hash=sha256,
+            last_modified_at=now,
+            indexed_at=now,
+            status="active",
+        )
+        db.add(pf)
+        return pf
+
+    @staticmethod
+    def create_managed_file(
+        db: Session,
+        project_id: int,
+        payload: ManagedFileCreateRequest,
+        settings: Settings,
+        path_security: PathSecurityService,
+    ) -> ProjectFile:
+        project = DomainService.get_project(db, project_id)
+        project_root = path_security.validate_project_root(project.root_path)
+        safe_rel = path_security.validate_relative_path(payload.relative_path)
+        raw_bytes = payload.content.encode("utf-8")
+
+        created_file = path_security.safe_write_new_file(
+            project_root,
+            safe_rel,
+            raw_bytes,
+            settings.max_file_size_bytes,
+        )
+
+        pf = DomainService._upsert_managed_file_record(
+            db, project_id, safe_rel, raw_bytes, path_security
+        )
+        project.updated_at = datetime.now(timezone.utc)
+        try:
+            _commit_or_raise(db, duplicate_message=f"File '{safe_rel}' already exists.")
+        except Exception:
+            try:
+                created_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        db.refresh(pf)
+        return pf
+
+    @staticmethod
+    def upload_managed_files(
+        db: Session,
+        project_id: int,
+        payload: FileUploadRequest,
+        settings: Settings,
+        path_security: PathSecurityService,
+    ) -> FileUploadResponse:
+        if len(payload.files) > settings.max_upload_files:
+            raise AppException(
+                message=f"Too many files in upload batch (max {settings.max_upload_files}).",
+                code="UPLOAD_TOO_MANY_FILES",
+                status_code=400,
+            )
+
+        total_utf8_bytes = sum(len(item.content.encode("utf-8")) for item in payload.files)
+        if total_utf8_bytes > settings.max_upload_total_bytes:
+            raise AppException(
+                message=f"Aggregate upload size ({total_utf8_bytes} bytes) exceeds maximum of {settings.max_upload_total_bytes} bytes.",
+                code="UPLOAD_TOO_LARGE",
+                status_code=400,
+            )
+
+        project = DomainService.get_project(db, project_id)
+        project_root = path_security.validate_project_root(project.root_path)
+
+        created_records: list[ProjectFile] = []
+        created_paths: list[Path] = []
+        errors: list[str] = []
+        skipped = 0
+
+        for item in payload.files:
+            try:
+                safe_rel = path_security.validate_relative_path(item.relative_path)
+                raw_bytes = item.content.encode("utf-8")
+                written_path = path_security.safe_write_new_file(
+                    project_root,
+                    safe_rel,
+                    raw_bytes,
+                    settings.max_file_size_bytes,
+                )
+                created_paths.append(written_path)
+                pf = DomainService._upsert_managed_file_record(
+                    db, project_id, safe_rel, raw_bytes, path_security
+                )
+                created_records.append(pf)
+            except AppException as exc:
+                skipped += 1
+                errors.append(f"{item.relative_path}: {exc.message}")
+
+        if created_records:
+            project.updated_at = datetime.now(timezone.utc)
+            try:
+                _commit_or_raise(db)
+            except Exception:
+                for written in created_paths:
+                    try:
+                        written.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            for pf in created_records:
+                db.refresh(pf)
+
+        return FileUploadResponse(
+            project_id=project_id,
+            uploaded_count=len(created_records),
+            skipped_count=skipped,
+            files=[ProjectFileRead.model_validate(pf) for pf in created_records],
+            errors=errors,
+        )
+
+    @staticmethod
+    def read_project_file_content(
+        db: Session,
+        project_id: int,
+        file_id: int,
+        settings: Settings,
+        path_security: PathSecurityService,
+    ) -> FileContentResponse:
+        project = DomainService.get_project(db, project_id)
+        pf = db.get(ProjectFile, file_id)
+        if pf is None or pf.project_id != project_id or pf.status != "active":
+            raise AppException(
+                message=f"ProjectFile {file_id} not found for project {project_id}.",
+                code="NOT_FOUND",
+                status_code=404,
+            )
+        project_root = path_security.validate_project_root(project.root_path)
+        raw_bytes = path_security.safe_open_read_bytes(
+            project_root, pf.relative_path, settings.max_file_size_bytes
+        )
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AppException(
+                message="File is not valid UTF-8 text.",
+                code="INVALID_ENCODING",
+                status_code=400,
+            ) from exc
+
+        return FileContentResponse(
+            id=pf.id,
+            project_id=pf.project_id,
+            relative_path=pf.relative_path,
+            language=pf.language,
+            size_bytes=len(raw_bytes),
+            content=text,
+        )
+
+    @staticmethod
+    def delete_project_file(
+        db: Session,
+        project_id: int,
+        file_id: int,
+        path_security: PathSecurityService,
+    ) -> None:
+        project = DomainService.get_project(db, project_id)
+        pf = db.get(ProjectFile, file_id)
+        if pf is None or pf.project_id != project_id or pf.status != "active":
+            raise AppException(
+                message=f"ProjectFile {file_id} not found for project {project_id}.",
+                code="NOT_FOUND",
+                status_code=404,
+            )
+        project_root = path_security.validate_project_root(project.root_path)
+        target = path_security.resolve_safe_file(project_root, pf.relative_path)
+
+        pf.status = "removed"
+        project.updated_at = datetime.now(timezone.utc)
+        _commit_or_raise(db)
+
+        try:
+            target.unlink()
+        except OSError as exc:
+            pf.status = "active"
+            try:
+                db.commit()
+            except SQLAlchemyError:
+                db.rollback()
+            raise AppException(
+                message="Failed to delete file from managed workspace.",
+                code="FILE_DELETE_ERROR",
+                status_code=500,
+            ) from exc
 
     @staticmethod
     def create_analysis(db: Session, payload: CodeAnalysisCreate) -> CodeAnalysis:

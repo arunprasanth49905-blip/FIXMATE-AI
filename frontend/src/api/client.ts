@@ -5,11 +5,16 @@ import type {
   BugFindingRead,
   CodeAnalysisRead,
   DashboardOverviewResponse,
+  FileContentResponse,
   FileScanResponse,
+  FileUploadRequest,
+  FileUploadResponse,
   HealthResponse,
+  ManagedFileCreateRequest,
   ProjectCreate,
   ProjectFileRead,
   ProjectRead,
+  ProjectUpdate,
   SystemInfoResponse,
 } from '../types/api';
 
@@ -102,8 +107,33 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateProject: (projectId: number, payload: ProjectUpdate): Promise<ProjectRead> =>
+    requestJson<ProjectRead>(`/projects/${projectId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
   deleteProject: (projectId: number): Promise<void> =>
     requestJson<void>(`/projects/${projectId}`, { method: 'DELETE' }),
+  createManagedFile: (
+    projectId: number,
+    payload: ManagedFileCreateRequest
+  ): Promise<ProjectFileRead> =>
+    requestJson<ProjectFileRead>(`/projects/${projectId}/files/create`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uploadManagedFiles: (
+    projectId: number,
+    payload: FileUploadRequest
+  ): Promise<FileUploadResponse> =>
+    requestJson<FileUploadResponse>(`/projects/${projectId}/files/upload`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  readProjectFileContent: (projectId: number, fileId: number): Promise<FileContentResponse> =>
+    requestJson<FileContentResponse>(`/projects/${projectId}/files/${fileId}/content`),
+  deleteProjectFile: (projectId: number, fileId: number): Promise<void> =>
+    requestJson<void>(`/projects/${projectId}/files/${fileId}`, { method: 'DELETE' }),
   listAnalyses: (projectId?: number): Promise<CodeAnalysisRead[]> =>
     requestJson<CodeAnalysisRead[]>(
       projectId !== undefined ? `/analyses?project_id=${projectId}` : '/analyses'

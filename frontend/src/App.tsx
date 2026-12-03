@@ -16,6 +16,7 @@ import type {
   NavSectionId,
   ProjectCreate,
   ProjectRead,
+  ProjectUpdate,
   SystemInfoResponse,
 } from './types/api';
 
@@ -110,6 +111,11 @@ export function App() {
     await loadDashboardData();
   };
 
+  const handleUpdateProject = async (projectId: number, payload: ProjectUpdate) => {
+    await apiClient.updateProject(projectId, payload);
+    await loadDashboardData();
+  };
+
   const handleDeleteProject = async (projectId: number) => {
     await apiClient.deleteProject(projectId);
     await loadDashboardData();
@@ -170,8 +176,19 @@ export function App() {
               loading={loading}
               error={error}
               onCreateProject={handleCreateProject}
+              onUpdateProject={handleUpdateProject}
               onDeleteProject={handleDeleteProject}
               onRetry={() => void loadDashboardData()}
+              onRefreshProjects={loadDashboardData}
+              onOpenCodeAnalysis={(projectId) => {
+                setSelectedProjectId(projectId);
+                setActiveSection('code-analysis');
+              }}
+              onOpenBugDetection={(projectId) => {
+                setSelectedProjectId(projectId);
+                setSelectedAnalysisId(null);
+                setActiveSection('bug-detection');
+              }}
             />
           )}
 

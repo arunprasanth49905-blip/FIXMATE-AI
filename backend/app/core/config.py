@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     )
     max_scan_files: int = Field(default=2000, ge=1, le=50000)
     max_file_size_bytes: int = Field(default=512 * 1024, ge=1024, le=10 * 1024 * 1024)
+    max_upload_files: int = Field(default=50, ge=1, le=500)
+    max_upload_total_bytes: int = Field(default=2 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
     max_analysis_total_bytes: int = Field(
         default=4 * 1024 * 1024, ge=4096, le=50 * 1024 * 1024
     )
