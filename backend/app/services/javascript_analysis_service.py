@@ -1,4 +1,4 @@
-"""Deterministic JavaScript static analysis (read-only, no code execution)."""
+"""Deterministic JavaScript lexical & pattern static analysis (read-only, no code execution)."""
 
 import re
 from typing import Optional
@@ -6,168 +6,488 @@ from typing import Optional
 from app.services.analysis_types import DetectedFinding
 
 _IMPORT_RE = re.compile(
-    r"^\s*import\s+(?:(?P<default>[A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{(?P<named>[^}]+)\})?\s*from\s+['\"][^'\"]+['\"]"
+    r"^\s*import\s+(?:(?P<type_kw>type\s+))?(?:(?P<default>[A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{(?P<named>[^}]+)\})?\s*from\s+['\"][^'\"]+['\"]"
 )
 _VAR_RE = re.compile(r"\bvar\s+([A-Za-z_$][\w$]*)")
 _LOOSE_EQ_RE = re.compile(r"(?<![=!<>])(==|!=)(?!=)")
 _EVAL_RE = re.compile(r"\b(eval|Function)\s*\(")
-_EMPTY_CATCH_RE = re.compile(r"catch\s*(?:\([^)]*\))?\s*\{\s*\}")
+_EMPTY_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
+_ASSIGN_IN_COND_RE = re.compile(r"\b(?:if|while)\s*\(\s*[A-Za-z_$][\w$.]*\s*=(?![=>])[^=]")
+_UNREACHABLE_AFTER_RETURN_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:return\b[^;\n]*;|throw\b[^;\n]*;)[ \t]*\n[ \t]*(?![}\s]|$)(?:const|let|var|return|throw|if|for|while|[A-Za-z_$][\w$]*\s*[=(])"
+)
+
+_REGEX_PRECEDING_KEYWORDS: frozenset[str] = frozenset(
+    {"return", "typeof", "void", "delete", "await", "yield", "case", "throw", "in", "of", "else"}
+)
+_REGEX_PRECEDING_CHARS: frozenset[str] = frozenset("([{,;:=!&|?~^+-*%<>")
 
 
-def check_balanced_delimiters(source_code: str, lang_label: str, rule_id: str) -> Optional[DetectedFinding]:
-    """Detect unbalanced braces/parens/brackets and unterminated strings outside comments."""
+def scan_js_tokens(
+    source_code: str, lang_label: str, rule_id: str
+) -> tuple[str, list[tuple[int, str]], Optional[DetectedFinding]]:
+    """
+    Lexically scan JS/TS source code, returning (masked_code, comments, syntax_error).
+
+    `masked_code` preserves exact length and line breaks while replacing comment,
+    string/template literal contents, and regex literal contents with spaces.
+    """
+    n = len(source_code)
+    out: list[str] = []
+    comments: list[tuple[int, str]] = []
     stack: list[tuple[str, int, int]] = []
     pairs = {"(": ")", "[": "]", "{": "}"}
     closing = {")": "(", "]": "[", "}": "{"}
 
+    # Stack for template interpolation braces: stores brace depth when `${` was entered
+    template_expr_braces: list[int] = []
+
     i = 0
-    n = len(source_code)
     line = 1
     col = 1
-    in_single = False
-    in_double = False
-    in_template = False
-    in_line_comment = False
-    in_block_comment = False
+    last_sig_char = ""
+    last_ident = ""
+
+    def _is_regex_start() -> bool:
+        # JSX/TSX closing tags (`</div>`, `</>`) begin with `</`, never a regex literal
+        if last_sig_char == "<" and i > 0 and source_code[i - 1] == "<":
+            return False
+        if last_sig_char == "":
+            return True
+        if last_sig_char in _REGEX_PRECEDING_CHARS:
+            return True
+        if last_ident in _REGEX_PRECEDING_KEYWORDS:
+            return True
+        return False
 
     while i < n:
         ch = source_code[i]
         nxt = source_code[i + 1] if i + 1 < n else ""
 
         if ch == "\n":
+            out.append("\n")
             line += 1
             col = 1
-            in_line_comment = False
             i += 1
             continue
 
-        if in_line_comment:
-            i += 1
-            col += 1
-            continue
-
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                col += 2
-                continue
-            i += 1
-            col += 1
-            continue
-
-        if in_single or in_double or in_template:
-            if ch == "\\":
-                i += 2
-                col += 2
-                continue
-            if in_single and ch == "'":
-                in_single = False
-            elif in_double and ch == '"':
-                in_double = False
-            elif in_template and ch == "`":
-                in_template = False
-            i += 1
-            col += 1
-            continue
-
+        # Line comment
         if ch == "/" and nxt == "/":
-            in_line_comment = True
-            i += 2
-            col += 2
+            start_line = line
+            buf: list[str] = []
+            while i < n and source_code[i] != "\n":
+                buf.append(source_code[i])
+                out.append(" ")
+                i += 1
+                col += 1
+            comments.append((start_line, "".join(buf)))
             continue
+
+        # Block comment
         if ch == "/" and nxt == "*":
-            in_block_comment = True
+            start_line = line
+            buf = ["/*", ]
+            out.extend([" ", " "])
             i += 2
             col += 2
+            closed = False
+            while i < n:
+                c = source_code[i]
+                if c == "\n":
+                    out.append("\n")
+                    buf.append("\n")
+                    line += 1
+                    col = 1
+                    i += 1
+                    continue
+                if c == "*" and i + 1 < n and source_code[i + 1] == "/":
+                    out.extend([" ", " "])
+                    buf.append("*/")
+                    i += 2
+                    col += 2
+                    closed = True
+                    break
+                out.append(" ")
+                buf.append(c)
+                i += 1
+                col += 1
+            comments.append((start_line, "".join(buf)))
+            if not closed:
+                return (
+                    "".join(out),
+                    comments,
+                    DetectedFinding(
+                        rule_id=rule_id,
+                        title=f"{lang_label} syntax error: unterminated block comment",
+                        description=f"Block comment opened at line {start_line} is never closed.",
+                        severity="critical",
+                        category="syntax",
+                        line_start=start_line,
+                        line_end=start_line,
+                        column_number=1,
+                        confidence=0.98,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Close the block comment with '*/'.",
+                    ),
+                )
             continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "`":
-            in_template = True
-        elif ch in pairs:
+
+        # Single or double quoted string
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(quote)
+            i += 1
+            col += 1
+            closed = False
+            while i < n:
+                c = source_code[i]
+                if c == "\\":
+                    out.append(" ")
+                    i += 1
+                    col += 1
+                    if i < n:
+                        out.append("\n" if source_code[i] == "\n" else " ")
+                        if source_code[i] == "\n":
+                            line += 1
+                            col = 1
+                        else:
+                            col += 1
+                        i += 1
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                    line += 1
+                    col = 1
+                    i += 1
+                    break
+                if c == quote:
+                    out.append(quote)
+                    i += 1
+                    col += 1
+                    closed = True
+                    break
+                out.append(" ")
+                i += 1
+                col += 1
+            if not closed:
+                return (
+                    "".join(out),
+                    comments,
+                    DetectedFinding(
+                        rule_id=rule_id,
+                        title=f"{lang_label} syntax error: unterminated string literal",
+                        description="A string literal was opened but never closed.",
+                        severity="critical",
+                        category="syntax",
+                        line_start=line,
+                        line_end=line,
+                        column_number=col,
+                        confidence=0.98,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Close the unterminated string literal.",
+                    ),
+                )
+            last_sig_char = quote
+            last_ident = ""
+            continue
+
+        # Template literal
+        if ch == "`":
+            out.append("`")
+            i += 1
+            col += 1
+            closed = False
+            while i < n:
+                c = source_code[i]
+                if c == "\\":
+                    out.append(" ")
+                    i += 1
+                    col += 1
+                    if i < n:
+                        out.append("\n" if source_code[i] == "\n" else " ")
+                        if source_code[i] == "\n":
+                            line += 1
+                            col = 1
+                        else:
+                            col += 1
+                        i += 1
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                    line += 1
+                    col = 1
+                    i += 1
+                    continue
+                if c == "`":
+                    out.append("`")
+                    i += 1
+                    col += 1
+                    closed = True
+                    break
+                if c == "$" and i + 1 < n and source_code[i + 1] == "{":
+                    out.extend(["$", "{"])
+                    stack.append(("{", line, col + 1))
+                    template_expr_braces.append(len(stack))
+                    i += 2
+                    col += 2
+                    last_sig_char = "{"
+                    last_ident = ""
+                    break
+                out.append(" ")
+                i += 1
+                col += 1
+            if not closed and not template_expr_braces:
+                return (
+                    "".join(out),
+                    comments,
+                    DetectedFinding(
+                        rule_id=rule_id,
+                        title=f"{lang_label} syntax error: unterminated template literal",
+                        description="A template literal was opened but never closed.",
+                        severity="critical",
+                        category="syntax",
+                        line_start=line,
+                        line_end=line,
+                        column_number=col,
+                        confidence=0.98,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Close the unterminated template literal with '`'.",
+                    ),
+                )
+            if closed:
+                last_sig_char = "`"
+                last_ident = ""
+            continue
+
+        # Regex literal
+        if ch == "/" and _is_regex_start():
+            out.append("/")
+            i += 1
+            col += 1
+            in_class = False
+            closed = False
+            while i < n:
+                c = source_code[i]
+                if c == "\\":
+                    out.append(" ")
+                    i += 1
+                    col += 1
+                    if i < n and source_code[i] != "\n":
+                        out.append(" ")
+                        i += 1
+                        col += 1
+                    continue
+                if c == "\n":
+                    out.append("\n")
+                    line += 1
+                    col = 1
+                    i += 1
+                    break
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    out.append("/")
+                    i += 1
+                    col += 1
+                    closed = True
+                    while i < n and source_code[i].isalpha():
+                        out.append(source_code[i])
+                        i += 1
+                        col += 1
+                    break
+                out.append(" ")
+                i += 1
+                col += 1
+            if not closed:
+                return (
+                    "".join(out),
+                    comments,
+                    DetectedFinding(
+                        rule_id=rule_id,
+                        title=f"{lang_label} syntax error: unterminated regex literal",
+                        description="A regular expression literal was opened but never closed.",
+                        severity="critical",
+                        category="syntax",
+                        line_start=line,
+                        line_end=line,
+                        column_number=col,
+                        confidence=0.95,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Close the regular expression literal with '/'.",
+                    ),
+                )
+            last_sig_char = "/"
+            last_ident = ""
+            continue
+
+        # Regular code character
+        out.append(ch)
+        if ch in pairs:
             stack.append((ch, line, col))
+            last_sig_char = ch
+            last_ident = ""
         elif ch in closing:
             if not stack or stack[-1][0] != closing[ch]:
-                return DetectedFinding(
-                    rule_id=rule_id,
-                    title=f"{lang_label} syntax error: unmatched '{ch}'",
-                    description=f"Unexpected closing delimiter '{ch}' at line {line}, column {col}.",
-                    severity="critical",
-                    category="syntax",
-                    line_start=line,
-                    line_end=line,
-                    column_number=col,
-                    confidence=0.98,
-                    detection_source="Static Analysis",
-                    suggested_resolution=f"Check matching opening delimiter for '{ch}'.",
+                return (
+                    "".join(out),
+                    comments,
+                    DetectedFinding(
+                        rule_id=rule_id,
+                        title=f"{lang_label} syntax error: unmatched '{ch}'",
+                        description=f"Unexpected closing delimiter '{ch}' at line {line}, column {col}.",
+                        severity="critical",
+                        category="syntax",
+                        line_start=line,
+                        line_end=line,
+                        column_number=col,
+                        confidence=0.98,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Check matching opening delimiter for '{ch}'.",
+                    ),
                 )
+            if template_expr_braces and len(stack) == template_expr_braces[-1] and ch == "}":
+                stack.pop()
+                template_expr_braces.pop()
+                # Resume scanning the rest of the enclosing template literal
+                i += 1
+                col += 1
+                closed_tpl = False
+                while i < n:
+                    c = source_code[i]
+                    if c == "\\":
+                        out.append(" ")
+                        i += 1
+                        col += 1
+                        if i < n:
+                            out.append("\n" if source_code[i] == "\n" else " ")
+                            if source_code[i] == "\n":
+                                line += 1
+                                col = 1
+                            else:
+                                col += 1
+                            i += 1
+                        continue
+                    if c == "\n":
+                        out.append("\n")
+                        line += 1
+                        col = 1
+                        i += 1
+                        continue
+                    if c == "`":
+                        out.append("`")
+                        i += 1
+                        col += 1
+                        closed_tpl = True
+                        break
+                    if c == "$" and i + 1 < n and source_code[i + 1] == "{":
+                        out.extend(["$", "{"])
+                        stack.append(("{", line, col + 1))
+                        template_expr_braces.append(len(stack))
+                        i += 2
+                        col += 2
+                        break
+                    out.append(" ")
+                    i += 1
+                    col += 1
+                if not closed_tpl and not template_expr_braces:
+                    return (
+                        "".join(out),
+                        comments,
+                        DetectedFinding(
+                            rule_id=rule_id,
+                            title=f"{lang_label} syntax error: unterminated template literal",
+                            description="A template literal was opened but never closed.",
+                            severity="critical",
+                            category="syntax",
+                            line_start=line,
+                            line_end=line,
+                            column_number=col,
+                            confidence=0.98,
+                            detection_source="Static Analysis",
+                            suggested_resolution="Close the unterminated template literal with '`'.",
+                        ),
+                    )
+                last_sig_char = "`" if closed_tpl else "{"
+                last_ident = ""
+                continue
             stack.pop()
+            last_sig_char = ch
+            last_ident = ""
+        elif ch.isalnum() or ch in ("_", "$"):
+            if last_sig_char == "IDENT":
+                last_ident += ch
+            else:
+                last_ident = ch
+                last_sig_char = "IDENT"
+        elif not ch.isspace():
+            last_sig_char = ch
+            last_ident = ""
 
         i += 1
         col += 1
 
-    if in_single or in_double or in_template:
-        return DetectedFinding(
-            rule_id=rule_id,
-            title=f"{lang_label} syntax error: unterminated string literal",
-            description="A string or template literal was opened but never closed.",
-            severity="critical",
-            category="syntax",
-            line_start=line,
-            line_end=line,
-            column_number=col,
-            confidence=0.98,
-            detection_source="Static Analysis",
-            suggested_resolution="Close the unterminated string or template literal.",
-        )
-
     if stack:
         opener, open_line, open_col = stack[-1]
-        return DetectedFinding(
-            rule_id=rule_id,
-            title=f"{lang_label} syntax error: unclosed '{opener}'",
-            description=f"Delimiter '{opener}' opened at line {open_line} is never closed.",
-            severity="critical",
-            category="syntax",
-            line_start=open_line,
-            line_end=open_line,
-            column_number=open_col,
-            confidence=0.98,
-            detection_source="Static Analysis",
-            suggested_resolution=f"Add the matching closing '{pairs[opener]}'.",
+        return (
+            "".join(out),
+            comments,
+            DetectedFinding(
+                rule_id=rule_id,
+                title=f"{lang_label} syntax error: unclosed '{opener}'",
+                description=f"Delimiter '{opener}' opened at line {open_line} is never closed.",
+                severity="critical",
+                category="syntax",
+                line_start=open_line,
+                line_end=open_line,
+                column_number=open_col,
+                confidence=0.98,
+                detection_source="Static Analysis",
+                suggested_resolution=f"Add the matching closing '{pairs[opener]}'.",
+            ),
         )
 
-    return None
+    return "".join(out), comments, None
 
 
-def run_js_family_checks(source_code: str, lang_label: str, prefix: str) -> list[DetectedFinding]:
-    """Run deterministic pattern checks shared by JavaScript and TypeScript."""
+def check_balanced_delimiters(
+    source_code: str, lang_label: str, rule_id: str
+) -> Optional[DetectedFinding]:
+    """Backward-compatible wrapper returning any lexical/delimiter syntax error."""
+    _, _, syntax_err = scan_js_tokens(source_code, lang_label, rule_id)
+    return syntax_err
+
+
+def run_js_family_checks(
+    masked_code: str, lang_label: str, prefix: str
+) -> list[DetectedFinding]:
+    """Run deterministic pattern checks on lexically masked JavaScript/TypeScript code."""
     findings: list[DetectedFinding] = []
-    lines = source_code.splitlines()
+    lines = masked_code.splitlines()
     imported_symbols: list[tuple[str, int]] = []
 
     for idx, line_text in enumerate(lines, start=1):
         stripped = line_text.strip()
-        if stripped.startswith("//") or stripped.startswith("*"):
+        if not stripped:
             continue
 
         m_imp = _IMPORT_RE.match(line_text)
         if m_imp:
-            if m_imp.group("default"):
-                imported_symbols.append((m_imp.group("default"), idx))
-            if m_imp.group("named"):
-                for part in m_imp.group("named").split(","):
-                    clean = part.strip()
-                    if not clean:
-                        continue
-                    if clean.startswith("type "):
-                        clean = clean[5:].strip()
-                    alias = clean.split(" as ")[-1].strip()
-                    if alias:
-                        imported_symbols.append((alias, idx))
+            if m_imp.group("type_kw"):
+                # TypeScript type-only imports are erased at runtime and often used in annotations
+                pass
+            else:
+                if m_imp.group("default"):
+                    imported_symbols.append((m_imp.group("default"), idx))
+                if m_imp.group("named"):
+                    for part in m_imp.group("named").split(","):
+                        clean = part.strip()
+                        if not clean or clean.startswith("type "):
+                            continue
+                        alias = clean.split(" as ")[-1].strip()
+                        if alias:
+                            imported_symbols.append((alias, idx))
 
         if _EVAL_RE.search(line_text):
             findings.append(
@@ -223,7 +543,7 @@ def run_js_family_checks(source_code: str, lang_label: str, prefix: str) -> list
                 )
             )
 
-        if "debugger" in stripped and re.search(r"\bdebugger\b", stripped):
+        if re.search(r"\bdebugger\b", stripped):
             findings.append(
                 DetectedFinding(
                     rule_id=f"{prefix}005",
@@ -240,8 +560,25 @@ def run_js_family_checks(source_code: str, lang_label: str, prefix: str) -> list
                 )
             )
 
-    for match in _EMPTY_CATCH_RE.finditer(source_code):
-        lineno = source_code[: match.start()].count("\n") + 1
+        if _ASSIGN_IN_COND_RE.search(line_text):
+            findings.append(
+                DetectedFinding(
+                    rule_id=f"{prefix}008",
+                    title="Suspicious assignment inside conditional expression",
+                    description="Single '=' inside an if/while condition may be an unintended assignment instead of '==='.",
+                    severity="high",
+                    category="logic-bug",
+                    line_start=idx,
+                    line_end=idx,
+                    column_number=1,
+                    confidence=0.9,
+                    detection_source="Static Analysis",
+                    suggested_resolution="Use '===' for comparison or move the assignment outside the condition.",
+                )
+            )
+
+    for match in _EMPTY_CATCH_RE.finditer(masked_code):
+        lineno = masked_code[: match.start()].count("\n") + 1
         findings.append(
             DetectedFinding(
                 rule_id=f"{prefix}006",
@@ -258,8 +595,26 @@ def run_js_family_checks(source_code: str, lang_label: str, prefix: str) -> list
             )
         )
 
+    for match in _UNREACHABLE_AFTER_RETURN_RE.finditer(masked_code):
+        lineno = masked_code[: match.end()].count("\n") + 1
+        findings.append(
+            DetectedFinding(
+                rule_id=f"{prefix}009",
+                title="Unreachable code after return/throw",
+                description="Statement following return or throw in the same block will not execute.",
+                severity="low",
+                category="dead-code",
+                line_start=lineno,
+                line_end=lineno,
+                column_number=1,
+                confidence=0.85,
+                detection_source="Static Analysis",
+                suggested_resolution="Remove the unreachable statement or adjust control flow.",
+            )
+        )
+
     for sym, imp_line in imported_symbols:
-        occurrences = len(re.findall(rf"\b{re.escape(sym)}\b", source_code))
+        occurrences = len(re.findall(rf"\b{re.escape(sym)}\b", masked_code))
         if occurrences <= 1:
             findings.append(
                 DetectedFinding(
@@ -271,7 +626,7 @@ def run_js_family_checks(source_code: str, lang_label: str, prefix: str) -> list
                     line_start=imp_line,
                     line_end=imp_line,
                     column_number=1,
-                    confidence=0.75,
+                    confidence=0.8,
                     detection_source="Static Analysis",
                     suggested_resolution=f"Remove unused import '{sym}'.",
                 )
@@ -281,10 +636,10 @@ def run_js_family_checks(source_code: str, lang_label: str, prefix: str) -> list
 
 
 class JavaScriptAnalysisService:
-    """Runs deterministic static checks on JavaScript (.js, .jsx) files."""
+    """Runs deterministic lexical & pattern static checks on JavaScript (.js, .jsx) files."""
 
     def analyze(self, source_code: str) -> tuple[list[DetectedFinding], bool]:
-        syntax_err = check_balanced_delimiters(source_code, "JavaScript", "JS001")
+        masked_code, _, syntax_err = scan_js_tokens(source_code, "JavaScript", "JS001")
         if syntax_err is not None:
             return [syntax_err], True
-        return run_js_family_checks(source_code, "JavaScript", "JS"), False
+        return run_js_family_checks(masked_code, "JavaScript", "JS"), False

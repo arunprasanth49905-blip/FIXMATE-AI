@@ -51,34 +51,38 @@ class GeminiAnalysisService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _build_prompt(
+    _PROMPT_HEADER = (
+        "You are a senior software security and reliability reviewer.\n"
+        "Analyze the following source files for real software bugs, logic errors, "
+        "resource leaks, and security vulnerabilities.\n"
+        "Return ONLY a JSON array of objects with these fields:\n"
+        '  "relative_path": string,\n'
+        '  "title": string (max 120 chars),\n'
+        '  "description": string,\n'
+        '  "severity": one of ["critical", "high", "medium", "low", "informational"],\n'
+        '  "category": string,\n'
+        '  "line_start": integer or null,\n'
+        '  "column_number": integer or null,\n'
+        '  "confidence": number between 0.0 and 1.0,\n'
+        '  "suggested_resolution": string\n'
+        "If no bugs are found, return [].\n\n"
+    )
+
+    def _build_prompt_batches(
         self, files: list[tuple[str, str, str]]
-    ) -> tuple[str, list[str]]:
+    ) -> tuple[list[tuple[str, list[str]]], list[str]]:
         """
-        Build a bounded prompt from [(relative_path, language, source_code)].
+        Pack sanitized file blocks deterministically into bounded prompt batches.
 
-        Returns (prompt_text, included_relative_paths).
+        Returns ([(prompt_text, included_paths), ...], omitted_oversized_paths).
         """
-        header = (
-            "You are a senior software security and reliability reviewer.\n"
-            "Analyze the following source files for real software bugs, logic errors, "
-            "resource leaks, and security vulnerabilities.\n"
-            "Return ONLY a JSON array of objects with these fields:\n"
-            '  "relative_path": string,\n'
-            '  "title": string (max 120 chars),\n'
-            '  "description": string,\n'
-            '  "severity": one of ["critical", "high", "medium", "low", "informational"],\n'
-            '  "category": string,\n'
-            '  "line_start": integer or null,\n'
-            '  "column_number": integer or null,\n'
-            '  "confidence": number between 0.0 and 1.0,\n'
-            '  "suggested_resolution": string\n'
-            "If no bugs are found, return [].\n\n"
-        )
+        max_body = max(500, self._settings.gemini_max_prompt_chars - len(self._PROMPT_HEADER))
+        batches: list[tuple[str, list[str]]] = []
+        omitted: list[str] = []
 
-        budget = self._settings.gemini_max_prompt_chars - len(header)
-        chunks: list[str] = []
-        included: list[str] = []
+        current_chunks: list[str] = []
+        current_paths: list[str] = []
+        current_len = 0
 
         for rel_path, language, raw_source in files:
             scrubbed = redact_secrets_from_source(raw_source)
@@ -86,12 +90,33 @@ class GeminiAnalysisService:
                 f"{idx}: {line}" for idx, line in enumerate(scrubbed.splitlines(), start=1)
             )
             block = f"=== FILE: {rel_path} ({language}) ===\n{numbered_lines}\n\n"
-            if len(block) <= budget:
-                chunks.append(block)
-                included.append(rel_path)
-                budget -= len(block)
+            if len(block) > max_body:
+                omitted.append(rel_path)
+                continue
 
-        return header + "".join(chunks), included
+            if current_chunks and current_len + len(block) > max_body:
+                batches.append((self._PROMPT_HEADER + "".join(current_chunks), current_paths))
+                current_chunks = []
+                current_paths = []
+                current_len = 0
+
+            current_chunks.append(block)
+            current_paths.append(rel_path)
+            current_len += len(block)
+
+        if current_chunks:
+            batches.append((self._PROMPT_HEADER + "".join(current_chunks), current_paths))
+
+        return batches, omitted
+
+    def _build_prompt(
+        self, files: list[tuple[str, str, str]]
+    ) -> tuple[str, list[str]]:
+        """Build a single bounded prompt (backward-compatible helper)."""
+        batches, _ = self._build_prompt_batches(files)
+        if not batches:
+            return self._PROMPT_HEADER, []
+        return batches[0]
 
     def _parse_findings_json(
         self, raw_text: str, valid_paths: set[str]
@@ -175,10 +200,10 @@ class GeminiAnalysisService:
         self, files: list[tuple[str, str, str]]
     ) -> tuple[dict[str, list[DetectedFinding]], str, Optional[str]]:
         """
-        Analyze sanitized files via Gemini.
+        Analyze sanitized files via bounded Gemini batches.
 
         Returns (findings_by_rel_path, gemini_status, error_message).
-        gemini_status in {'completed', 'unavailable', 'failed', 'skipped'}.
+        gemini_status in {'completed', 'partial', 'unavailable', 'failed', 'skipped'}.
         """
         if not files:
             return {}, "skipped", None
@@ -190,49 +215,69 @@ class GeminiAnalysisService:
                 "Gemini API key is not configured; static analysis completed independently.",
             )
 
-        prompt, included_paths = self._build_prompt(files)
-        if not included_paths:
+        batches, omitted_paths = self._build_prompt_batches(files)
+        if not batches:
+            omitted_list = ", ".join(omitted_paths[:5])
             return (
                 {},
                 "skipped",
-                "Files exceeded the Gemini prompt budget; static analysis completed independently.",
+                f"Files exceeded the Gemini prompt budget ({omitted_list}); static analysis completed independently.",
             )
 
-        try:
-            raw_text = await asyncio.wait_for(
-                asyncio.to_thread(self._call_gemini_sync, prompt),
-                timeout=float(self._settings.gemini_timeout_seconds),
+        merged: dict[str, list[DetectedFinding]] = {}
+        batch_errors: list[str] = []
+        succeeded_batches = 0
+
+        for prompt, included_paths in batches:
+            try:
+                raw_text = await asyncio.wait_for(
+                    asyncio.to_thread(self._call_gemini_sync, prompt),
+                    timeout=float(self._settings.gemini_timeout_seconds),
+                )
+                parsed = self._parse_findings_json(raw_text, set(included_paths))
+                for rel_path, items in parsed.items():
+                    merged.setdefault(rel_path, []).extend(items)
+                succeeded_batches += 1
+            except (TimeoutError, asyncio.TimeoutError):
+                batch_errors.append(
+                    f"Gemini analysis timed out after {self._settings.gemini_timeout_seconds}s."
+                )
+            except (json.JSONDecodeError, ValueError) as exc:
+                logger.warning("Malformed Gemini analysis JSON: %s", exc)
+                batch_errors.append(
+                    "Gemini returned malformed JSON output; static findings preserved."
+                )
+            except Exception as exc:
+                raw_msg = redact_secrets_from_source(str(exc))
+                api_key = self._settings.gemini_api_key.strip()
+                if api_key:
+                    raw_msg = raw_msg.replace(api_key, "[REDACTED]")
+                lowered = raw_msg.lower()
+                if "429" in lowered or "quota" in lowered or "resource_exhausted" in lowered:
+                    batch_errors.append("Gemini API quota or rate limit exceeded.")
+                elif "401" in lowered or "403" in lowered or "api_key_invalid" in lowered:
+                    batch_errors.append("Gemini API key was rejected.")
+                elif "404" in lowered or "not found" in lowered:
+                    batch_errors.append("Configured Gemini model was not found or is unavailable.")
+                elif isinstance(exc, (ConnectionError, OSError)) or "network" in lowered or "connect" in lowered:
+                    batch_errors.append("Network error while contacting Gemini API.")
+                else:
+                    logger.warning("Gemini analysis failed: %s", raw_msg)
+                    detail = " ".join(raw_msg.split())[:160]
+                    msg = (
+                        f"Gemini analysis failed due to an upstream error ({type(exc).__name__}: {detail})."
+                        if detail
+                        else f"Gemini analysis failed due to an upstream error ({type(exc).__name__})."
+                    )
+                    batch_errors.append(msg)
+
+        if omitted_paths:
+            batch_errors.append(
+                f"Gemini omitted {len(omitted_paths)} oversized file(s): {', '.join(omitted_paths[:5])}."
             )
-            parsed = self._parse_findings_json(raw_text, set(included_paths))
-            return parsed, "completed", None
-        except (TimeoutError, asyncio.TimeoutError):
-            return (
-                {},
-                "failed",
-                f"Gemini analysis timed out after {self._settings.gemini_timeout_seconds}s.",
-            )
-        except (json.JSONDecodeError, ValueError) as exc:
-            logger.warning("Malformed Gemini analysis JSON: %s", exc)
-            return {}, "failed", "Gemini returned malformed JSON output; static findings preserved."
-        except Exception as exc:
-            raw_msg = redact_secrets_from_source(str(exc))
-            api_key = self._settings.gemini_api_key.strip()
-            if api_key:
-                raw_msg = raw_msg.replace(api_key, "[REDACTED]")
-            lowered = raw_msg.lower()
-            if "429" in lowered or "quota" in lowered or "resource_exhausted" in lowered:
-                return {}, "failed", "Gemini API quota or rate limit exceeded."
-            if "401" in lowered or "403" in lowered or "api_key_invalid" in lowered:
-                return {}, "failed", "Gemini API key was rejected."
-            if "404" in lowered or "not found" in lowered:
-                return {}, "failed", "Configured Gemini model was not found or is unavailable."
-            if isinstance(exc, (ConnectionError, OSError)) or "network" in lowered or "connect" in lowered:
-                return {}, "failed", "Network error while contacting Gemini API."
-            logger.warning("Gemini analysis failed: %s", raw_msg)
-            detail = " ".join(raw_msg.split())[:160]
-            msg = (
-                f"Gemini analysis failed due to an upstream error ({type(exc).__name__}: {detail})."
-                if detail
-                else f"Gemini analysis failed due to an upstream error ({type(exc).__name__})."
-            )
-            return {}, "failed", msg
+
+        if succeeded_batches == 0:
+            return {}, "failed", batch_errors[0] if batch_errors else "Gemini analysis failed."
+        if batch_errors:
+            return merged, "partial", "; ".join(dict.fromkeys(batch_errors))[:1000]
+        return merged, "completed", None

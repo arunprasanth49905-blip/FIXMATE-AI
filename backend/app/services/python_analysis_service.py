@@ -1,19 +1,114 @@
-"""Deterministic Python static analysis using Python's ast module (read-only)."""
+"""Deterministic, scope-aware Python static analysis using Python's ast module (read-only)."""
 
 import ast
+import builtins
+from dataclasses import dataclass, field
 from typing import Optional
 
 from app.services.analysis_types import DetectedFinding
 
+_PYTHON_BUILTINS: frozenset[str] = frozenset(dir(builtins)) | {
+    "__name__",
+    "__file__",
+    "__package__",
+    "__doc__",
+    "__spec__",
+    "__loader__",
+    "__cached__",
+    "__builtins__",
+}
+_SUBPROCESS_CALLS: frozenset[str] = frozenset(
+    {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+)
+_TERMINAL_STMTS = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
+@dataclass
+class _Scope:
+    kind: str  # 'module' | 'function' | 'class' | 'comprehension'
+    name: str
+    defined: dict[str, ast.AST] = field(default_factory=dict)
+    params: set[str] = field(default_factory=set)
+    globals_decl: set[str] = field(default_factory=set)
+    nonlocals_decl: set[str] = field(default_factory=set)
+    loaded: set[str] = field(default_factory=set)
+    load_nodes: list[tuple[str, ast.Name]] = field(default_factory=list)
+
+
+def _extract_names_from_annotation_str(expr_str: str) -> set[str]:
+    """Safely extract identifier names from a string type annotation."""
+    try:
+        parsed = ast.parse(expr_str, mode="eval")
+    except SyntaxError:
+        return set()
+    return {node.id for node in ast.walk(parsed) if isinstance(node, ast.Name)}
+
 
 class _PythonASTVisitor(ast.NodeVisitor):
-    """Collects static bug patterns, dangerous calls, unused symbols, and leaks."""
+    """Scope-aware AST visitor for Python security, correctness, and hygiene checks."""
 
-    def __init__(self) -> None:
+    def __init__(self, tree: ast.Module) -> None:
         self.findings: list[DetectedFinding] = []
         self.imported_names: dict[str, int] = {}
-        self.used_names: set[str] = set()
-        self._with_open_ids: set[int] = set()
+        self.all_used_names: set[str] = set()
+        self.has_star_import: bool = False
+
+        # Import alias tracking
+        self._pickle_modules: set[str] = set()
+        self._pickle_loads_funcs: set[str] = set()
+        self._subprocess_modules: set[str] = set()
+        self._subprocess_funcs: set[str] = set()
+
+        # Resource management tracking
+        self._managed_open_ids: set[int] = set()
+
+        # Scope stack
+        self._scopes: list[_Scope] = [_Scope(kind="module", name="<module>")]
+        self._precollect_module_bindings(tree)
+
+    def _precollect_module_bindings(self, tree: ast.Module) -> None:
+        """Pre-collect module-level definitions so forward-referenced functions/classes resolve."""
+        mod_scope = self._scopes[0]
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                mod_scope.defined.setdefault(node.name, node)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if bound != "*":
+                        mod_scope.defined.setdefault(bound, node)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "__future__":
+                    continue
+                for alias in node.names:
+                    if alias.name == "*":
+                        self.has_star_import = True
+                    else:
+                        bound = alias.asname or alias.name
+                        mod_scope.defined.setdefault(bound, node)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    self._collect_target_names(target, mod_scope)
+                if (
+                    len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "__all__"
+                    and isinstance(node.value, (ast.List, ast.Tuple, ast.Set))
+                ):
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            self.all_used_names.add(elt.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                mod_scope.defined.setdefault(node.target.id, node.target)
+
+    def _collect_target_names(self, target: ast.AST, scope: _Scope) -> None:
+        if isinstance(target, ast.Name):
+            scope.defined.setdefault(target.id, target)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._collect_target_names(elt, scope)
+        elif isinstance(target, ast.Starred):
+            self._collect_target_names(target.value, scope)
 
     def _add(
         self,
@@ -44,29 +139,281 @@ class _PythonASTVisitor(ast.NodeVisitor):
             )
         )
 
+    def _check_unreachable_in_block(self, stmts: list[ast.stmt]) -> None:
+        for idx, stmt in enumerate(stmts[:-1]):
+            if isinstance(stmt, _TERMINAL_STMTS):
+                next_stmt = stmts[idx + 1]
+                self._add(
+                    rule_id="PY011",
+                    title="Unreachable code after terminal statement",
+                    description="Statements following return, raise, break, or continue will never execute.",
+                    severity="low",
+                    category="dead-code",
+                    node=next_stmt,
+                    confidence=0.95,
+                    suggested_resolution="Remove the unreachable statement or restructure control flow.",
+                )
+                break
+
+    def generic_visit(self, node: ast.AST) -> None:
+        for field_name in ("body", "orelse", "finalbody"):
+            val = getattr(node, field_name, None)
+            if isinstance(val, list) and val and all(isinstance(x, ast.stmt) for x in val):
+                self._check_unreachable_in_block(val)
+        super().generic_visit(node)
+
     def visit_Import(self, node: ast.Import) -> None:
+        cur = self._scopes[-1]
         for alias in node.names:
             bound = alias.asname or alias.name.split(".")[0]
             if bound != "*":
-                self.imported_names.setdefault(bound, node.lineno)
+                if cur.kind == "module":
+                    self.imported_names.setdefault(bound, node.lineno)
+                cur.defined.setdefault(bound, node)
+                if alias.name == "pickle":
+                    self._pickle_modules.add(bound)
+                elif alias.name == "subprocess":
+                    self._subprocess_modules.add(bound)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.module == "__future__":
             return
+        cur = self._scopes[-1]
         for alias in node.names:
             if alias.name == "*":
+                self.has_star_import = True
                 continue
             bound = alias.asname or alias.name
-            self.imported_names.setdefault(bound, node.lineno)
+            if cur.kind == "module":
+                self.imported_names.setdefault(bound, node.lineno)
+            cur.defined.setdefault(bound, node)
+            if node.module == "pickle" and alias.name == "loads":
+                self._pickle_loads_funcs.add(bound)
+            elif node.module == "subprocess" and alias.name in _SUBPROCESS_CALLS:
+                self._subprocess_funcs.add(bound)
         self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self._scopes[-1].globals_decl.update(node.names)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        self._scopes[-1].nonlocals_decl.update(node.names)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, (ast.Load, ast.Del)):
-            self.used_names.add(node.id)
-        self.generic_visit(node)
+        cur = self._scopes[-1]
+        if isinstance(node.ctx, ast.Store):
+            if node.id not in cur.globals_decl and node.id not in cur.nonlocals_decl:
+                cur.defined.setdefault(node.id, node)
+        elif isinstance(node.ctx, (ast.Load, ast.Del)):
+            cur.loaded.add(node.id)
+            self.all_used_names.add(node.id)
+            if isinstance(node.ctx, ast.Load):
+                cur.load_nodes.append((node.id, node))
+
+    def _visit_annotation(self, ann: Optional[ast.AST]) -> None:
+        if ann is None:
+            return
+        if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+            self.all_used_names.update(_extract_names_from_annotation_str(ann.value))
+        else:
+            for sub in ast.walk(ann):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    self.all_used_names.update(_extract_names_from_annotation_str(sub.value))
+            self.visit(ann)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._visit_annotation(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
+            self.visit(node.target)
+        elif isinstance(node.target, ast.Name):
+            self._scopes[-1].defined.setdefault(node.target.id, node.target)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self.visit(node.value)
+        if isinstance(node.target, ast.Name):
+            cur = self._scopes[-1]
+            cur.loaded.add(node.target.id)
+            self.all_used_names.add(node.target.id)
+            if (
+                node.target.id not in cur.globals_decl
+                and node.target.id not in cur.nonlocals_decl
+            ):
+                cur.defined.setdefault(node.target.id, node.target)
+        else:
+            self.visit(node.target)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        target_scope = self._scopes[-1]
+        for s in reversed(self._scopes):
+            if s.kind != "comprehension":
+                target_scope = s
+                break
+        target_scope.defined.setdefault(node.target.id, node.target)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._scopes[-1].defined.setdefault(node.name, node)
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+
+        cls_scope = _Scope(kind="class", name=node.name)
+        self._scopes.append(cls_scope)
+        self._check_unreachable_in_block(node.body)
+        for stmt in node.body:
+            self.visit(stmt)
+        self._scopes.pop()
+        self._scopes[-1].loaded.update(cls_scope.loaded)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._handle_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._handle_function(node)
+
+    def _handle_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._scopes[-1].defined.setdefault(node.name, node)
+        self._check_function_defaults(node)
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for d in node.args.defaults:
+            self.visit(d)
+        for kd in node.args.kw_defaults:
+            if kd is not None:
+                self.visit(kd)
+        self._visit_annotation(node.returns)
+
+        fn_scope = _Scope(kind="function", name=node.name)
+        for arg in (
+            list(node.args.posonlyargs)
+            + list(node.args.args)
+            + list(node.args.kwonlyargs)
+        ):
+            fn_scope.params.add(arg.arg)
+            fn_scope.defined.setdefault(arg.arg, arg)
+            self._visit_annotation(arg.annotation)
+        if node.args.vararg:
+            fn_scope.params.add(node.args.vararg.arg)
+            fn_scope.defined.setdefault(node.args.vararg.arg, node.args.vararg)
+            self._visit_annotation(node.args.vararg.annotation)
+        if node.args.kwarg:
+            fn_scope.params.add(node.args.kwarg.arg)
+            fn_scope.defined.setdefault(node.args.kwarg.arg, node.args.kwarg)
+            self._visit_annotation(node.args.kwarg.annotation)
+
+        self._scopes.append(fn_scope)
+        self._check_unreachable_in_block(node.body)
+        for stmt in node.body:
+            self.visit(stmt)
+        self._scopes.pop()
+
+        self._scopes[-1].loaded.update(fn_scope.loaded)
+
+        for name, target_node in fn_scope.defined.items():
+            if (
+                name.startswith("_")
+                or name in fn_scope.params
+                or name in fn_scope.globals_decl
+                or name in fn_scope.nonlocals_decl
+            ):
+                continue
+            if name not in fn_scope.loaded:
+                self._add(
+                    rule_id="PY007",
+                    title=f"Unused local variable '{name}'",
+                    description=f"Local variable '{name}' in '{node.name}' is assigned but never read.",
+                    severity="low",
+                    category="dead-code",
+                    node=target_node,
+                    confidence=0.85,
+                    suggested_resolution=f"Remove unused variable '{name}' or prefix with '_' if intentional.",
+                )
+
+        if not self.has_star_import:
+            enclosing_bound: set[str] = set()
+            for s in self._scopes:
+                if s.kind != "class":
+                    enclosing_bound.update(s.defined.keys())
+                    enclosing_bound.update(s.params)
+            reported_undef: set[str] = set()
+            for name, load_node in fn_scope.load_nodes:
+                if (
+                    name in reported_undef
+                    or name in fn_scope.defined
+                    or name in fn_scope.params
+                    or name in enclosing_bound
+                    or name in _PYTHON_BUILTINS
+                ):
+                    continue
+                reported_undef.add(name)
+                self._add(
+                    rule_id="PY009",
+                    title=f"Undefined variable '{name}'",
+                    description=f"Identifier '{name}' in '{node.name}' is referenced without being defined or imported.",
+                    severity="high",
+                    category="name-error",
+                    node=load_node,
+                    confidence=0.9,
+                    suggested_resolution=f"Define '{name}' or import it before referencing it.",
+                )
+
+    def _visit_comprehension(
+        self, generators: list[ast.comprehension], element_nodes: list[ast.AST]
+    ) -> None:
+        comp_scope = _Scope(kind="comprehension", name="<comp>")
+        self._scopes.append(comp_scope)
+        for gen in generators:
+            self.visit(gen.iter)
+            self._collect_target_names(gen.target, comp_scope)
+            for cond in gen.ifs:
+                self.visit(cond)
+        for elt in element_nodes:
+            self.visit(elt)
+        self._scopes.pop()
+        self._scopes[-1].loaded.update(comp_scope.loaded)
+        self._scopes[-1].load_nodes.extend(
+            (name, n) for name, n in comp_scope.load_nodes if name not in comp_scope.defined
+        )
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node.generators, [node.key, node.value])
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        lam_scope = _Scope(kind="function", name="<lambda>")
+        for arg in (
+            list(node.args.posonlyargs)
+            + list(node.args.args)
+            + list(node.args.kwonlyargs)
+        ):
+            lam_scope.params.add(arg.arg)
+            lam_scope.defined.setdefault(arg.arg, arg)
+        if node.args.vararg:
+            lam_scope.params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            lam_scope.params.add(node.args.kwarg.arg)
+        self._scopes.append(lam_scope)
+        self.visit(node.body)
+        self._scopes.pop()
+        self._scopes[-1].loaded.update(lam_scope.loaded)
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        cur = self._scopes[-1]
+        if node.name:
+            cur.defined.setdefault(node.name, node)
         if node.type is None:
             self._add(
                 rule_id="PY002",
@@ -91,18 +438,65 @@ class _PythonASTVisitor(ast.NodeVisitor):
             )
         self.generic_visit(node)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._check_function_defaults(node)
-        self._check_unused_locals(node)
+    def visit_MatchAs(self, node: ast.MatchAs) -> None:
+        if node.name:
+            self._scopes[-1].defined.setdefault(node.name, node)
         self.generic_visit(node)
 
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._check_function_defaults(node)
-        self._check_unused_locals(node)
+    def visit_MatchStar(self, node: ast.MatchStar) -> None:
+        if node.name:
+            self._scopes[-1].defined.setdefault(node.name, node)
+        self.generic_visit(node)
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
+        if node.rest:
+            self._scopes[-1].defined.setdefault(node.rest, node)
+        self.generic_visit(node)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        for stmt in node.finalbody:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    break
+                if isinstance(sub, (ast.Return, ast.Break, ast.Continue)):
+                    self._add(
+                        rule_id="PY012",
+                        title="Jump statement inside 'finally' block",
+                        description="Using return/break/continue inside 'finally' silently discards active exceptions.",
+                        severity="high",
+                        category="error-handling",
+                        node=sub,
+                        confidence=0.95,
+                        suggested_resolution="Move return/break/continue outside the finally block.",
+                    )
+        self.generic_visit(node)
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        seen_keys: set[object] = set()
+        for key in node.keys:
+            if isinstance(key, ast.Constant) and isinstance(
+                key.value, (str, int, float, bool, type(None))
+            ):
+                typed_key = (type(key.value), key.value)
+                if typed_key in seen_keys:
+                    self._add(
+                        rule_id="PY010",
+                        title=f"Duplicate dictionary key '{key.value}'",
+                        description="Duplicate key in dictionary literal overwrites the earlier entry.",
+                        severity="medium",
+                        category="logic-bug",
+                        node=key,
+                        confidence=0.95,
+                        suggested_resolution="Remove or rename the duplicate dictionary key.",
+                    )
+                else:
+                    seen_keys.add(typed_key)
         self.generic_visit(node)
 
     def _check_function_defaults(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        all_defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+        all_defaults = list(node.args.defaults) + [
+            d for d in node.args.kw_defaults if d is not None
+        ]
         for default in all_defaults:
             if isinstance(default, (ast.List, ast.Dict, ast.Set)):
                 self._add(
@@ -116,31 +510,13 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     suggested_resolution="Default to None and initialize the mutable container inside the function body.",
                 )
 
-    def _check_unused_locals(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        assigned: dict[str, ast.Name] = {}
-        loaded: set[str] = set()
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name):
-                if isinstance(child.ctx, ast.Store) and not child.id.startswith("_"):
-                    assigned.setdefault(child.id, child)
-                elif isinstance(child.ctx, ast.Load):
-                    loaded.add(child.id)
-        for name, target_node in assigned.items():
-            if name not in loaded:
-                self._add(
-                    rule_id="PY007",
-                    title=f"Unused local variable '{name}'",
-                    description=f"Local variable '{name}' in '{node.name}' is assigned but never read.",
-                    severity="low",
-                    category="dead-code",
-                    node=target_node,
-                    confidence=0.8,
-                    suggested_resolution=f"Remove unused variable '{name}' or prefix with '_' if intentional.",
-                )
-
     def visit_Compare(self, node: ast.Compare) -> None:
         for op, comparator in zip(node.ops, node.comparators):
-            if isinstance(op, (ast.Eq, ast.NotEq)) and isinstance(comparator, ast.Constant) and comparator.value is None:
+            if (
+                isinstance(op, (ast.Eq, ast.NotEq))
+                and isinstance(comparator, ast.Constant)
+                and comparator.value is None
+            ):
                 self._add(
                     rule_id="PY005",
                     title="Equality comparison to None instead of identity check",
@@ -151,7 +527,12 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     confidence=0.95,
                     suggested_resolution="Replace '== None' with 'is None' (or 'is not None').",
                 )
-            elif isinstance(op, (ast.Is, ast.IsNot)) and isinstance(comparator, ast.Constant) and isinstance(comparator.value, (int, str, float, bytes)) and not isinstance(comparator.value, bool):
+            elif (
+                isinstance(op, (ast.Is, ast.IsNot))
+                and isinstance(comparator, ast.Constant)
+                and isinstance(comparator.value, (int, str, float, bytes))
+                and not isinstance(comparator.value, bool)
+            ):
                 self._add(
                     rule_id="PY005B",
                     title="Identity check ('is') used with literal value",
@@ -164,12 +545,19 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 )
         self.generic_visit(node)
 
-    def visit_With(self, node: ast.With) -> None:
-        for item in node.items:
+    def _mark_with_items(self, items: list[ast.withitem]) -> None:
+        for item in items:
             if isinstance(item.context_expr, ast.Call):
                 func = item.context_expr.func
                 if isinstance(func, ast.Name) and func.id == "open":
-                    self._with_open_ids.add(id(item.context_expr))
+                    self._managed_open_ids.add(id(item.context_expr))
+
+    def visit_With(self, node: ast.With) -> None:
+        self._mark_with_items(node.items)
+        self.generic_visit(node)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        self._mark_with_items(node.items)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -186,7 +574,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     confidence=0.95,
                     suggested_resolution=f"Avoid '{func.id}()'; use ast.literal_eval() or explicit parsing.",
                 )
-            elif func.id == "open" and id(node) not in self._with_open_ids:
+            elif func.id == "open" and id(node) not in self._managed_open_ids:
                 self._add(
                     rule_id="PY008",
                     title="File opened without context manager ('with')",
@@ -197,8 +585,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     confidence=0.8,
                     suggested_resolution="Wrap open() in a 'with open(...) as f:' block.",
                 )
-        elif isinstance(func, ast.Attribute):
-            if func.attr == "loads" and isinstance(func.value, ast.Name) and func.value.id == "pickle":
+            elif func.id in self._pickle_loads_funcs:
                 self._add(
                     rule_id="PY003B",
                     title="Unsafe deserialization via pickle.loads()",
@@ -209,7 +596,49 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     confidence=0.95,
                     suggested_resolution="Use JSON or another safe serialization format for untrusted inputs.",
                 )
-            elif isinstance(func.value, ast.Name) and func.value.id == "subprocess":
+            elif func.id in self._subprocess_funcs:
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        self._add(
+                            rule_id="PY003C",
+                            title="Subprocess invocation with shell=True",
+                            description="shell=True exposes the command to shell-injection vulnerabilities.",
+                            severity="high",
+                            category="security",
+                            node=node,
+                            confidence=0.9,
+                            suggested_resolution="Pass argument lists with shell=False.",
+                        )
+        elif isinstance(func, ast.Attribute):
+            if func.attr in ("enter_context", "enter_async_context") and node.args:
+                arg0 = node.args[0]
+                if (
+                    isinstance(arg0, ast.Call)
+                    and isinstance(arg0.func, ast.Name)
+                    and arg0.func.id == "open"
+                ):
+                    self._managed_open_ids.add(id(arg0))
+
+            if (
+                func.attr == "loads"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self._pickle_modules
+            ):
+                self._add(
+                    rule_id="PY003B",
+                    title="Unsafe deserialization via pickle.loads()",
+                    description="pickle.loads() can execute arbitrary code when given untrusted data.",
+                    severity="critical",
+                    category="security",
+                    node=node,
+                    confidence=0.95,
+                    suggested_resolution="Use JSON or another safe serialization format for untrusted inputs.",
+                )
+            elif (
+                isinstance(func.value, ast.Name)
+                and func.value.id in self._subprocess_modules
+                and func.attr in _SUBPROCESS_CALLS
+            ):
                 for kw in node.keywords:
                     if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                         self._add(
@@ -226,7 +655,7 @@ class _PythonASTVisitor(ast.NodeVisitor):
 
 
 class PythonAnalysisService:
-    """Runs safe AST-based static analysis on Python source code."""
+    """Runs safe, scope-aware AST static analysis on Python source code."""
 
     def analyze(self, source_code: str) -> tuple[list[DetectedFinding], bool]:
         """Return (findings, parse_failed)."""
@@ -252,11 +681,11 @@ class PythonAnalysisService:
                 True,
             )
 
-        visitor = _PythonASTVisitor()
+        visitor = _PythonASTVisitor(tree)
         visitor.visit(tree)
 
         for name, lineno in visitor.imported_names.items():
-            if name not in visitor.used_names and not name.startswith("_"):
+            if name not in visitor.all_used_names and not name.startswith("_"):
                 visitor.findings.append(
                     DetectedFinding(
                         rule_id="PY006",
@@ -267,7 +696,7 @@ class PythonAnalysisService:
                         line_start=lineno,
                         line_end=lineno,
                         column_number=1,
-                        confidence=0.8,
+                        confidence=0.85,
                         detection_source="Static Analysis",
                         suggested_resolution=f"Remove unused import '{name}' if not re-exported.",
                     )

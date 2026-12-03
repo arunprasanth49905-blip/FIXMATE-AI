@@ -17,6 +17,7 @@ from app.services.analysis_types import DetectedFinding
 from app.services.domain_service import DomainService
 from app.services.gemini_analysis_service import GeminiAnalysisService
 from app.services.path_security import PathSecurityService
+from app.services.project_graph_service import ProjectGraphService
 from app.services.static_analysis_service import StaticAnalysisService
 
 logger = get_logger(__name__)
@@ -31,11 +32,13 @@ class CodeAnalysisService:
         path_security: PathSecurityService,
         static_service: Optional[StaticAnalysisService] = None,
         gemini_analysis_service: Optional[GeminiAnalysisService] = None,
+        project_graph_service: Optional[ProjectGraphService] = None,
     ) -> None:
         self._settings = settings
         self._path_security = path_security
         self._static = static_service or StaticAnalysisService()
         self._gemini = gemini_analysis_service or GeminiAnalysisService(settings)
+        self._graph = project_graph_service or ProjectGraphService()
 
     @staticmethod
     def _is_duplicate_finding(
@@ -116,6 +119,7 @@ class CodeAnalysisService:
         total_bytes = 0
         files_for_gemini: list[tuple[str, str, str]] = []
         findings_by_file_id: dict[int, list[DetectedFinding]] = {}
+        source_by_file_id: dict[int, str] = {}
         operational_errors: list[str] = []
         files_scanned = 0
 
@@ -145,11 +149,33 @@ class CodeAnalysisService:
 
             total_bytes += len(raw_bytes)
             files_scanned += 1
+            source_by_file_id[pf.id] = source_code
 
             static_findings, parse_failed = self._static.analyze_file(language, source_code)
             findings_by_file_id[pf.id] = self._deduplicate_findings(list(static_findings))
             if not parse_failed:
                 files_for_gemini.append((pf.relative_path, language, source_code))
+
+        # Run project-level cross-file checks (selected-file scope stays strictly isolated)
+        if source_by_file_id:
+            all_active_files = list(
+                db.scalars(
+                    select(ProjectFile)
+                    .where(ProjectFile.project_id == project_id, ProjectFile.status == "active")
+                    .order_by(ProjectFile.relative_path.asc())
+                ).all()
+            )
+            graph_findings, _ = self._graph.analyze_dependencies(
+                all_active_files,
+                source_by_file_id,
+                target_file_ids={pf.id for pf in target_files} if requested_ids is not None else None,
+                is_full_project=(requested_ids is None),
+            )
+            for fid, g_items in graph_findings.items():
+                bucket = findings_by_file_id.setdefault(fid, [])
+                for g_item in g_items:
+                    if not self._is_duplicate_finding(bucket, g_item):
+                        bucket.append(g_item)
 
         # Run Gemini selectively after static analysis
         gemini_status = "not_requested"
@@ -172,7 +198,7 @@ class CodeAnalysisService:
         total_findings = sum(len(items) for items in findings_by_file_id.values())
 
         has_partial_issue = bool(operational_errors) or (
-            use_gemini and gemini_status in ("failed", "unavailable")
+            use_gemini and gemini_status in ("failed", "unavailable", "partial")
         )
         if files_scanned == 0 and operational_errors:
             final_status = "failed"

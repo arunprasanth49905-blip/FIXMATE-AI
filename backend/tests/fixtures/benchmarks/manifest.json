@@ -1,0 +1,187 @@
+{
+  "scoring_methodology": "Per-fixture multiset rule-ID matching: TP = sum(min(expected[r], actual[r])), FP = sum(max(0, actual[r] - expected[r])), FN = sum(max(0, expected[r] - actual[r])); TN += 1 for clean fixtures (expected_rules == []) with 0 findings.",
+  "fixtures": [
+    {
+      "id": "py_clean_async_and_types",
+      "language": "Python",
+      "path": "python/py_clean_async_and_types.py",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_nested_and_closure_clean",
+      "language": "Python",
+      "path": "python/py_nested_and_closure_clean.py",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_comments_and_strings_clean",
+      "language": "Python",
+      "path": "python/py_comments_and_strings_clean.py",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_syntax_error",
+      "language": "Python",
+      "path": "python/py_syntax_error.py",
+      "expected_rules": ["PY001"],
+      "is_syntax_error": true
+    },
+    {
+      "id": "py_security_direct",
+      "language": "Python",
+      "path": "python/py_security_direct.py",
+      "expected_rules": ["PY003", "PY003B", "PY003C"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_security_aliased",
+      "language": "Python",
+      "path": "python/py_security_aliased.py",
+      "expected_rules": ["PY003B", "PY003C"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_except_and_mutable",
+      "language": "Python",
+      "path": "python/py_except_and_mutable.py",
+      "expected_rules": ["PY002", "PY002B", "PY004"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_comparisons_and_leak",
+      "language": "Python",
+      "path": "python/py_comparisons_and_leak.py",
+      "expected_rules": ["PY005", "PY005B", "PY008"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_unused_import_and_local",
+      "language": "Python",
+      "path": "python/py_unused_import_and_local.py",
+      "expected_rules": ["PY006", "PY007"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_undefined_name",
+      "language": "Python",
+      "path": "python/py_undefined_name.py",
+      "expected_rules": ["PY009"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_dup_dict_and_unreachable",
+      "language": "Python",
+      "path": "python/py_dup_dict_and_unreachable.py",
+      "expected_rules": ["PY010", "PY011"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "py_finally_return",
+      "language": "Python",
+      "path": "python/py_finally_return.py",
+      "expected_rules": ["PY012"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "js_clean_modern",
+      "language": "JavaScript",
+      "path": "javascript/js_clean_modern.js",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "js_strings_and_comments",
+      "language": "JavaScript",
+      "path": "javascript/js_strings_and_comments.js",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "js_regex_literals",
+      "language": "JavaScript",
+      "path": "javascript/js_regex_literals.js",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "js_syntax_unclosed",
+      "language": "JavaScript",
+      "path": "javascript/js_syntax_unclosed.js",
+      "expected_rules": ["JS001"],
+      "is_syntax_error": true
+    },
+    {
+      "id": "js_syntax_unterminated_str",
+      "language": "JavaScript",
+      "path": "javascript/js_syntax_unterminated_str.js",
+      "expected_rules": ["JS001"],
+      "is_syntax_error": true
+    },
+    {
+      "id": "js_security_and_hygiene",
+      "language": "JavaScript",
+      "path": "javascript/js_security_and_hygiene.js",
+      "expected_rules": ["JS002", "JS003", "JS004", "JS005"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "js_empty_catch_and_unused_import",
+      "language": "JavaScript",
+      "path": "javascript/js_empty_catch_and_unused_import.js",
+      "expected_rules": ["JS006", "JS007"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "js_assignment_and_unreachable",
+      "language": "JavaScript",
+      "path": "javascript/js_assignment_and_unreachable.js",
+      "expected_rules": ["JS008", "JS009"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "ts_clean_typed",
+      "language": "TypeScript",
+      "path": "typescript/ts_clean_typed.ts",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "ts_strings_and_comments",
+      "language": "TypeScript",
+      "path": "typescript/ts_strings_and_comments.ts",
+      "expected_rules": [],
+      "is_syntax_error": false
+    },
+    {
+      "id": "ts_syntax_unclosed",
+      "language": "TypeScript",
+      "path": "typescript/ts_syntax_unclosed.ts",
+      "expected_rules": ["TS001"],
+      "is_syntax_error": true
+    },
+    {
+      "id": "ts_type_safety",
+      "language": "TypeScript",
+      "path": "typescript/ts_type_safety.ts",
+      "expected_rules": ["TS101", "TS102", "TS103"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "ts_js_shared_bugs",
+      "language": "TypeScript",
+      "path": "typescript/ts_js_shared_bugs.ts",
+      "expected_rules": ["TS002", "TS003", "TS004"],
+      "is_syntax_error": false
+    },
+    {
+      "id": "ts_unused_import_and_empty_catch",
+      "language": "TypeScript",
+      "path": "typescript/ts_unused_import_and_empty_catch.ts",
+      "expected_rules": ["TS006", "TS007"],
+      "is_syntax_error": false
+    }
+  ]
+}

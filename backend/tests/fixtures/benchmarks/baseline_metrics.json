@@ -1,0 +1,909 @@
+{
+  "fixture_count": 26,
+  "overall": {
+    "tp": 29,
+    "fp": 19,
+    "tn": 2,
+    "fn": 8,
+    "precision": 0.6042,
+    "recall": 0.7838,
+    "f1": 0.6824,
+    "specificity": 0.0952,
+    "accuracy": 0.5345
+  },
+  "duplicates": 1,
+  "syntax_tracking": {
+    "syntax_tp": 4,
+    "syntax_fp": 1,
+    "syntax_fn": 0
+  },
+  "by_language": {
+    "JavaScript": {
+      "tp": 8,
+      "fp": 8,
+      "tn": 1,
+      "fn": 2,
+      "precision": 0.5,
+      "recall": 0.8,
+      "f1": 0.6154,
+      "specificity": 0.1111,
+      "accuracy": 0.4737
+    },
+    "Python": {
+      "tp": 12,
+      "fp": 5,
+      "tn": 1,
+      "fn": 6,
+      "precision": 0.7059,
+      "recall": 0.6667,
+      "f1": 0.6857,
+      "specificity": 0.1667,
+      "accuracy": 0.5417
+    },
+    "TypeScript": {
+      "tp": 9,
+      "fp": 6,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.6,
+      "recall": 1.0,
+      "f1": 0.75,
+      "specificity": 0.0,
+      "accuracy": 0.6
+    }
+  },
+  "by_rule": {
+    "JS001": {
+      "tp": 2,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.6667,
+      "recall": 1.0,
+      "f1": 0.8,
+      "specificity": 0.0,
+      "accuracy": 0.6667,
+      "expected_count": 2,
+      "insufficient_evidence": false
+    },
+    "JS002": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS003": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS004": {
+      "tp": 1,
+      "fp": 2,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.3333,
+      "recall": 1.0,
+      "f1": 0.5,
+      "specificity": 0.0,
+      "accuracy": 0.3333,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS005": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS006": {
+      "tp": 1,
+      "fp": 2,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.3333,
+      "recall": 1.0,
+      "f1": 0.5,
+      "specificity": 0.0,
+      "accuracy": 0.3333,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS007": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS008": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "specificity": 0.0,
+      "accuracy": 0.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "JS009": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "specificity": 0.0,
+      "accuracy": 0.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY001": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY002": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY002B": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY003": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY003B": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 1.0,
+      "recall": 0.5,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 2,
+      "insufficient_evidence": false
+    },
+    "PY003C": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 1.0,
+      "recall": 0.5,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 2,
+      "insufficient_evidence": false
+    },
+    "PY004": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY005": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY005B": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY006": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY007": {
+      "tp": 1,
+      "fp": 2,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.3333,
+      "recall": 1.0,
+      "f1": 0.5,
+      "specificity": 0.0,
+      "accuracy": 0.3333,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY008": {
+      "tp": 1,
+      "fp": 2,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.3333,
+      "recall": 1.0,
+      "f1": 0.5,
+      "specificity": 0.0,
+      "accuracy": 0.3333,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY009": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "specificity": 0.0,
+      "accuracy": 0.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY010": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "specificity": 0.0,
+      "accuracy": 0.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY011": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "specificity": 0.0,
+      "accuracy": 0.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "PY012": {
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "specificity": 0.0,
+      "accuracy": 0.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS001": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS002": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS003": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS004": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS006": {
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "specificity": 0.0,
+      "accuracy": 1.0,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS007": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS101": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS102": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    },
+    "TS103": {
+      "tp": 1,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "f1": 0.6667,
+      "specificity": 0.0,
+      "accuracy": 0.5,
+      "expected_count": 1,
+      "insufficient_evidence": true
+    }
+  },
+  "fixtures": [
+    {
+      "id": "py_clean_async_and_types",
+      "language": "Python",
+      "expected": [],
+      "actual": [
+        "PY006"
+      ],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_nested_and_closure_clean",
+      "language": "Python",
+      "expected": [],
+      "actual": [
+        "PY007",
+        "PY007",
+        "PY008",
+        "PY008"
+      ],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 4,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_comments_and_strings_clean",
+      "language": "Python",
+      "expected": [],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 1,
+      "fn": 0
+    },
+    {
+      "id": "py_syntax_error",
+      "language": "Python",
+      "expected": [
+        "PY001"
+      ],
+      "actual": [
+        "PY001"
+      ],
+      "parse_failed": true,
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_security_direct",
+      "language": "Python",
+      "expected": [
+        "PY003",
+        "PY003B",
+        "PY003C"
+      ],
+      "actual": [
+        "PY003",
+        "PY003B",
+        "PY003C"
+      ],
+      "parse_failed": false,
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_security_aliased",
+      "language": "Python",
+      "expected": [
+        "PY003B",
+        "PY003C"
+      ],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 2
+    },
+    {
+      "id": "py_except_and_mutable",
+      "language": "Python",
+      "expected": [
+        "PY002",
+        "PY002B",
+        "PY004"
+      ],
+      "actual": [
+        "PY004",
+        "PY002",
+        "PY002B"
+      ],
+      "parse_failed": false,
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_comparisons_and_leak",
+      "language": "Python",
+      "expected": [
+        "PY005",
+        "PY005B",
+        "PY008"
+      ],
+      "actual": [
+        "PY005",
+        "PY005B",
+        "PY008"
+      ],
+      "parse_failed": false,
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_unused_import_and_local",
+      "language": "Python",
+      "expected": [
+        "PY006",
+        "PY007"
+      ],
+      "actual": [
+        "PY007",
+        "PY006"
+      ],
+      "parse_failed": false,
+      "tp": 2,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "py_undefined_name",
+      "language": "Python",
+      "expected": [
+        "PY009"
+      ],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1
+    },
+    {
+      "id": "py_dup_dict_and_unreachable",
+      "language": "Python",
+      "expected": [
+        "PY010",
+        "PY011"
+      ],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 2
+    },
+    {
+      "id": "py_finally_return",
+      "language": "Python",
+      "expected": [
+        "PY012"
+      ],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 1
+    },
+    {
+      "id": "js_clean_modern",
+      "language": "JavaScript",
+      "expected": [],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 1,
+      "fn": 0
+    },
+    {
+      "id": "js_strings_and_comments",
+      "language": "JavaScript",
+      "expected": [],
+      "actual": [
+        "JS002",
+        "JS003",
+        "JS004",
+        "JS005",
+        "JS004",
+        "JS006",
+        "JS006"
+      ],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 7,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "js_regex_literals",
+      "language": "JavaScript",
+      "expected": [],
+      "actual": [
+        "JS001"
+      ],
+      "parse_failed": true,
+      "tp": 0,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "js_syntax_unclosed",
+      "language": "JavaScript",
+      "expected": [
+        "JS001"
+      ],
+      "actual": [
+        "JS001"
+      ],
+      "parse_failed": true,
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "js_syntax_unterminated_str",
+      "language": "JavaScript",
+      "expected": [
+        "JS001"
+      ],
+      "actual": [
+        "JS001"
+      ],
+      "parse_failed": true,
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "js_security_and_hygiene",
+      "language": "JavaScript",
+      "expected": [
+        "JS002",
+        "JS003",
+        "JS004",
+        "JS005"
+      ],
+      "actual": [
+        "JS003",
+        "JS004",
+        "JS005",
+        "JS002"
+      ],
+      "parse_failed": false,
+      "tp": 4,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "js_empty_catch_and_unused_import",
+      "language": "JavaScript",
+      "expected": [
+        "JS006",
+        "JS007"
+      ],
+      "actual": [
+        "JS006",
+        "JS007"
+      ],
+      "parse_failed": false,
+      "tp": 2,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "js_assignment_and_unreachable",
+      "language": "JavaScript",
+      "expected": [
+        "JS008",
+        "JS009"
+      ],
+      "actual": [],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 0,
+      "tn": 0,
+      "fn": 2
+    },
+    {
+      "id": "ts_clean_typed",
+      "language": "TypeScript",
+      "expected": [],
+      "actual": [
+        "TS007"
+      ],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 1,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "ts_strings_and_comments",
+      "language": "TypeScript",
+      "expected": [],
+      "actual": [
+        "TS003",
+        "TS004",
+        "TS101",
+        "TS102",
+        "TS103"
+      ],
+      "parse_failed": false,
+      "tp": 0,
+      "fp": 5,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "ts_syntax_unclosed",
+      "language": "TypeScript",
+      "expected": [
+        "TS001"
+      ],
+      "actual": [
+        "TS001"
+      ],
+      "parse_failed": true,
+      "tp": 1,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "ts_type_safety",
+      "language": "TypeScript",
+      "expected": [
+        "TS101",
+        "TS102",
+        "TS103"
+      ],
+      "actual": [
+        "TS101",
+        "TS102",
+        "TS103"
+      ],
+      "parse_failed": false,
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "ts_js_shared_bugs",
+      "language": "TypeScript",
+      "expected": [
+        "TS002",
+        "TS003",
+        "TS004"
+      ],
+      "actual": [
+        "TS003",
+        "TS004",
+        "TS002"
+      ],
+      "parse_failed": false,
+      "tp": 3,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    },
+    {
+      "id": "ts_unused_import_and_empty_catch",
+      "language": "TypeScript",
+      "expected": [
+        "TS006",
+        "TS007"
+      ],
+      "actual": [
+        "TS006",
+        "TS007"
+      ],
+      "parse_failed": false,
+      "tp": 2,
+      "fp": 0,
+      "tn": 0,
+      "fn": 0
+    }
+  ]
+}

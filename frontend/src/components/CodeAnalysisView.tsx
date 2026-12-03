@@ -420,10 +420,14 @@ export function CodeAnalysisView({
                 )}
                 {lastAnalysisResult.status !== 'failed' &&
                   (lastAnalysisResult.gemini_status === 'failed' ||
-                    lastAnalysisResult.gemini_status === 'unavailable') && (
+                    lastAnalysisResult.gemini_status === 'unavailable' ||
+                    lastAnalysisResult.gemini_status === 'partial') && (
                     <div>
-                      Gemini analysis was unsuccessful (
-                      {lastAnalysisResult.error_message || lastAnalysisResult.gemini_status}).
+                      Gemini analysis was{' '}
+                      {lastAnalysisResult.gemini_status === 'partial'
+                        ? 'partially completed'
+                        : 'unsuccessful'}{' '}
+                      ({lastAnalysisResult.error_message || lastAnalysisResult.gemini_status}).
                       {lastAnalysisResult.total_findings > 0
                         ? ' Static analysis findings are preserved.'
                         : ' Static analysis found no bugs.'}
