@@ -1,0 +1,65 @@
+{
+  "scoring_methodology": "Per-project multiset rule-ID matching on target files: TP = sum(min(expected[r], actual[r])), FP = sum(max(0, actual[r] - expected[r])), FN = sum(max(0, expected[r] - actual[r])); TN += 1 for clean projects (expected_rules == []) with 0 findings.",
+  "projects": [
+    {
+      "id": "py_clean_pkg",
+      "language": "Python",
+      "root": "py_clean_pkg",
+      "files": [
+        "pkg/__init__.py",
+        "pkg/core.py",
+        "pkg/helpers.py",
+        "pkg/dyn.py",
+        "pkg/main.py"
+      ],
+      "expected_rules": []
+    },
+    {
+      "id": "py_missing_symbol_and_arity",
+      "language": "Python",
+      "root": "py_missing_symbol_and_arity",
+      "files": [
+        "pkg/__init__.py",
+        "pkg/helpers.py",
+        "pkg/consumer.py"
+      ],
+      "expected_rules": ["GRAPH003", "PY013", "PY013", "PY013", "PY013"]
+    },
+    {
+      "id": "py_read_before_assign_and_cycle",
+      "language": "Python",
+      "root": "py_read_before_assign_and_cycle",
+      "files": [
+        "a.py",
+        "b.py"
+      ],
+      "expected_rules": ["GRAPH002", "PY014"]
+    },
+    {
+      "id": "js_ts_clean_imports",
+      "language": "TypeScript",
+      "root": "js_ts_clean_imports",
+      "files": [
+        "tsconfig.json",
+        "src/utils/math.ts",
+        "src/utils/barrel.ts",
+        "src/legacy.js",
+        "src/components/Widget.tsx",
+        "src/index.ts"
+      ],
+      "expected_rules": []
+    },
+    {
+      "id": "js_ts_missing_symbol_and_arity",
+      "language": "TypeScript",
+      "root": "js_ts_missing_symbol_and_arity",
+      "files": [
+        "src/utils.ts",
+        "src/cycle_a.ts",
+        "src/cycle_b.ts",
+        "src/app.ts"
+      ],
+      "expected_rules": ["GRAPH001", "GRAPH002", "GRAPH003", "SEM001"]
+    }
+  ]
+}

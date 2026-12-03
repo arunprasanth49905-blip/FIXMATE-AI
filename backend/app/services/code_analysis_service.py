@@ -19,6 +19,7 @@ from app.services.gemini_analysis_service import GeminiAnalysisService
 from app.services.path_security import PathSecurityService
 from app.services.project_graph_service import ProjectGraphService
 from app.services.static_analysis_service import StaticAnalysisService
+from app.services.symbol_index_service import parse_tsconfig_json
 
 logger = get_logger(__name__)
 
@@ -156,7 +157,7 @@ class CodeAnalysisService:
             if not parse_failed:
                 files_for_gemini.append((pf.relative_path, language, source_code))
 
-        # Run project-level cross-file checks (selected-file scope stays strictly isolated)
+        # Run project-level cross-file & semantic checks (selected-file scope stays strictly isolated)
         if source_by_file_id:
             all_active_files = list(
                 db.scalars(
@@ -165,13 +166,71 @@ class CodeAnalysisService:
                     .order_by(ProjectFile.relative_path.asc())
                 ).all()
             )
+
+            # Safely read tsconfig.json (if present) for TypeScript path alias resolution
+            tsconfig_text: Optional[str] = None
+            try:
+                ts_bytes = self._path_security.safe_open_read_bytes(
+                    project_root, "tsconfig.json", self._settings.max_file_size_bytes
+                )
+                if b"\x00" not in ts_bytes:
+                    tsconfig_text = ts_bytes.decode("utf-8")
+            except (AppException, UnicodeDecodeError):
+                tsconfig_text = None
+
+            # Phase 6.4: In selected-file mode, safely load direct dependency neighbors for symbol context only
+            if requested_ids is not None:
+                tsconfig_obj = parse_tsconfig_json(tsconfig_text) if tsconfig_text else None
+                neighbor_ids = self._graph.find_direct_dependency_ids(
+                    target_files,
+                    all_active_files,
+                    source_by_file_id,
+                    tsconfig=tsconfig_obj,
+                )
+                pf_by_id = {pf.id: pf for pf in all_active_files}
+                for nid in neighbor_ids:
+                    neighbor = pf_by_id.get(nid)
+                    if neighbor is None or nid in source_by_file_id:
+                        continue
+                    if total_bytes + neighbor.size_bytes > self._settings.max_analysis_total_bytes:
+                        operational_errors.append(
+                            f"Dependency '{neighbor.relative_path}' skipped: analysis byte limit ({self._settings.max_analysis_total_bytes} bytes) reached."
+                        )
+                        break
+                    try:
+                        n_bytes = self._path_security.safe_open_read_bytes(
+                            project_root, neighbor.relative_path, self._settings.max_file_size_bytes
+                        )
+                        if b"\x00" in n_bytes:
+                            operational_errors.append(
+                                f"Dependency '{neighbor.relative_path}' unreadable: Binary content skipped."
+                            )
+                            continue
+                        n_src = n_bytes.decode("utf-8")
+                    except (AppException, UnicodeDecodeError) as exc:
+                        msg = (
+                            exc.message
+                            if isinstance(exc, AppException)
+                            else "Invalid UTF-8 encoding."
+                        )
+                        operational_errors.append(
+                            f"Dependency '{neighbor.relative_path}' unreadable: {msg}"
+                        )
+                        continue
+                    total_bytes += len(n_bytes)
+                    source_by_file_id[nid] = n_src
+
             graph_findings, _ = self._graph.analyze_dependencies(
                 all_active_files,
                 source_by_file_id,
                 target_file_ids={pf.id for pf in target_files} if requested_ids is not None else None,
                 is_full_project=(requested_ids is None),
+                tsconfig_text=tsconfig_text,
             )
+            target_id_set = {pf.id for pf in target_files}
             for fid, g_items in graph_findings.items():
+                if fid not in target_id_set:
+                    continue
                 bucket = findings_by_file_id.setdefault(fid, [])
                 for g_item in g_items:
                     if not self._is_duplicate_finding(bucket, g_item):

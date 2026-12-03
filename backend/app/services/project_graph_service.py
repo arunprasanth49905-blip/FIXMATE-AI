@@ -1,4 +1,4 @@
-"""Lightweight, read-only project dependency graph analysis for Python, JS, and TS."""
+"""Lightweight, deterministic cross-file dependency and semantic analysis for Python, JS, and TS."""
 
 import ast
 from collections import defaultdict
@@ -8,79 +8,461 @@ from typing import Optional
 
 from app.models.project_file import ProjectFile
 from app.services.analysis_types import DetectedFinding
-from app.services.javascript_analysis_service import scan_js_tokens
-
-_JS_REL_IMPORT_RE = re.compile(
-    r"""(?:import\s+(?:[\s\S]*?\s+from\s+)?|export\s+[\s\S]*?\s+from\s+|require\s*\()\s*['"](?P<spec>\.\.?/[^'"]+)['"]"""
+from app.services.symbol_index_service import (
+    FunctionSignature,
+    ImportRef,
+    ModuleIndex,
+    SymbolIndexService,
+    TsConfigPaths,
+    parse_tsconfig_json,
 )
-_JS_TS_EXTS = ("", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js", "/index.jsx")
+
+_ENTRYPOINT_BASENAMES: frozenset[str] = frozenset(
+    {"main.py", "app.py", "__init__.py", "__main__.py", "index.ts", "index.tsx", "index.js", "index.jsx", "app.tsx", "app.jsx"}
+)
 
 
-def _normalize_posix(path_str: str) -> str:
-    parts: list[str] = []
-    for part in PurePosixPath(path_str.replace("\\", "/")).parts:
-        if part in ("", "."):
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-            else:
-                return ""  # Escapes project root
-        else:
-            parts.append(part)
-    return "/".join(parts)
+def _is_test_or_entrypoint(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lower()
+    base = PurePosixPath(norm).name
+    if base in _ENTRYPOINT_BASENAMES:
+        return True
+    if base.startswith("test_") or base.endswith("_test.py"):
+        return True
+    if ".test." in base or ".spec." in base:
+        return True
+    if "/tests/" in f"/{norm}" or norm.startswith("tests/"):
+        return True
+    return False
 
 
-def _resolve_python_relative_import(
-    importer_rel: str, level: int, module: Optional[str], imported_names: list[str], active_paths: dict[str, int]
-) -> tuple[Optional[int], str]:
-    """Return (target_file_id_or_None, human_expected_target)."""
-    cur_dir = PurePosixPath(importer_rel).parent
-    up_parts = [".."] * max(0, level - 1)
-    base_dir = cur_dir.joinpath(*up_parts) if up_parts else cur_dir
+def _count_js_call_args(masked_code: str, open_paren_idx: int) -> Optional[int]:
+    """Count top-level arguments inside `(...)` starting at `open_paren_idx`; None if spread/unbalanced."""
+    n = len(masked_code)
+    depth = 0
+    i = open_paren_idx
+    arg_count = 0
+    has_token = False
 
-    candidates: list[str] = []
-    if module:
-        mod_rel = module.replace(".", "/")
-        raw_base = _normalize_posix(str(base_dir / mod_rel))
-        if raw_base:
-            candidates.extend([f"{raw_base}.py", f"{raw_base}/__init__.py"])
-        # Also handle `from .pkg import submod`
-        for name in imported_names:
-            sub = _normalize_posix(str(base_dir / mod_rel / name))
-            if sub:
-                candidates.extend([f"{sub}.py", f"{sub}/__init__.py"])
-        expected_label = f"{raw_base or mod_rel}.py"
-    else:
-        for name in imported_names:
-            sub = _normalize_posix(str(base_dir / name))
-            if sub:
-                candidates.extend([f"{sub}.py", f"{sub}/__init__.py"])
-        expected_label = f"{_normalize_posix(str(base_dir / (imported_names[0] if imported_names else '')) )}.py"
-
-    for cand in candidates:
-        if cand in active_paths:
-            return active_paths[cand], cand
-    return None, expected_label
-
-
-def _resolve_js_relative_import(
-    importer_rel: str, spec: str, active_paths: dict[str, int]
-) -> tuple[Optional[int], str]:
-    cur_dir = PurePosixPath(importer_rel).parent
-    joined = str(cur_dir / spec)
-    norm = _normalize_posix(joined)
-    if not norm:
-        return None, spec
-    for ext in _JS_TS_EXTS:
-        cand = f"{norm}{ext}"
-        if cand in active_paths:
-            return active_paths[cand], cand
-    return None, spec
+    while i < n:
+        ch = masked_code[i]
+        if ch in ("(", "[", "{"):
+            depth += 1
+            if depth > 1:
+                has_token = True
+        elif ch in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                return (arg_count + 1) if has_token else 0
+            has_token = True
+        elif ch == "," and depth == 1:
+            arg_count += 1
+            has_token = False
+        elif not ch.isspace():
+            if ch == "." and masked_code[i : i + 3] == "...":
+                return None  # Spread argument makes arity dynamic
+            has_token = True
+        i += 1
+    return None
 
 
 class ProjectGraphService:
-    """Builds a bounded local-import graph across indexed ProjectFile records."""
+    """Builds ModuleIndex graph and runs cross-file + semantic checks without code execution."""
+
+    def __init__(self, symbol_index: Optional[SymbolIndexService] = None) -> None:
+        self._indexer = symbol_index or SymbolIndexService()
+
+    def find_direct_dependency_ids(
+        self,
+        target_files: list[ProjectFile],
+        all_active_files: list[ProjectFile],
+        source_by_file_id: dict[int, str],
+        tsconfig: Optional[TsConfigPaths] = None,
+    ) -> list[int]:
+        """Return deduplicated file IDs of direct local imports for `target_files`."""
+        active_by_path = {
+            pf.relative_path.replace("\\", "/"): pf.id for pf in all_active_files
+        }
+        neighbor_ids: list[int] = []
+        seen: set[int] = {pf.id for pf in target_files}
+
+        for pf in target_files:
+            src = source_by_file_id.get(pf.id)
+            if src is None:
+                continue
+            mod_idx = self._indexer.build_module_index(pf, src)
+            for imp in mod_idx.imports:
+                if mod_idx.language == "Python":
+                    check_names = (
+                        [orig for orig, _ in imp.imported_names]
+                        if (imp.level >= 1 and not imp.module_spec and imp.imported_names)
+                        else [imp.imported_names[0][0] if imp.imported_names else None]
+                    )
+                    for nm in check_names:
+                        tid, _, is_local = self._indexer.resolve_python_target(
+                            mod_idx.relative_path,
+                            imp.level,
+                            imp.module_spec,
+                            nm,
+                            active_by_path,
+                        )
+                        if is_local and tid is not None and tid not in seen:
+                            seen.add(tid)
+                            neighbor_ids.append(tid)
+                elif mod_idx.language in ("JavaScript", "TypeScript"):
+                    tid, _, is_local = self._indexer.resolve_js_target(
+                        mod_idx.relative_path,
+                        imp.module_spec,
+                        active_by_path,
+                        tsconfig=tsconfig,
+                    )
+                    if is_local and tid is not None and tid not in seen:
+                        seen.add(tid)
+                        neighbor_ids.append(tid)
+
+        return neighbor_ids
+
+    def _resolve_symbol_in_module(
+        self,
+        target_idx: ModuleIndex,
+        symbol_name: str,
+        indices_by_id: dict[int, ModuleIndex],
+        active_by_path: dict[str, int],
+        tsconfig: Optional[TsConfigPaths],
+        visited: Optional[set[tuple[int, str]]] = None,
+    ) -> tuple[bool, bool]:
+        """
+        Check whether `symbol_name` is exported by `target_idx`.
+
+        Returns (found, uncertain). If `uncertain` is True, caller must not report GRAPH003.
+        """
+        if target_idx.parse_failed:
+            return False, True
+        if target_idx.has_getattr or target_idx.has_wildcard_reexport or target_idx.has_dynamic_exports:
+            return False, True
+
+        if target_idx.has_all:
+            if symbol_name in target_idx.all_exports:
+                return True, False
+            # If __all__ is explicitly defined, symbols outside it are not exported
+            return False, False
+
+        if symbol_name in target_idx.exports:
+            return True, False
+
+        # Python package __init__.py can implicitly expose sibling module `pkg/symbol_name.py`
+        if target_idx.language == "Python" and target_idx.relative_path.endswith("/__init__.py"):
+            pkg_dir = PurePosixPath(target_idx.relative_path).parent
+            for cand in (f"{pkg_dir}/{symbol_name}.py", f"{pkg_dir}/{symbol_name}/__init__.py"):
+                if cand in active_by_path:
+                    return True, False
+
+        # Follow explicit re-exports with cycle guard
+        if symbol_name in target_idx.re_exports:
+            seen = visited or set()
+            key = (target_idx.file_id, symbol_name)
+            if key in seen:
+                return False, True
+            seen.add(key)
+            mod_spec, level, orig_name = target_idx.re_exports[symbol_name]
+            if target_idx.language == "Python":
+                next_id, _, is_local = self._indexer.resolve_python_target(
+                    target_idx.relative_path, level, mod_spec, orig_name, active_by_path
+                )
+            else:
+                next_id, _, is_local = self._indexer.resolve_js_target(
+                    target_idx.relative_path, mod_spec, active_by_path, tsconfig=tsconfig
+                )
+            if not is_local or next_id is None or next_id not in indices_by_id:
+                return False, True
+            return self._resolve_symbol_in_module(
+                indices_by_id[next_id],
+                orig_name,
+                indices_by_id,
+                active_by_path,
+                tsconfig,
+                seen,
+            )
+
+        return False, False
+
+    def _resolve_signature_in_module(
+        self,
+        target_idx: ModuleIndex,
+        symbol_name: str,
+        indices_by_id: dict[int, ModuleIndex],
+        active_by_path: dict[str, int],
+        tsconfig: Optional[TsConfigPaths],
+        visited: Optional[set[tuple[int, str]]] = None,
+    ) -> Optional[FunctionSignature]:
+        if symbol_name in target_idx.functions:
+            return target_idx.functions[symbol_name]
+        if symbol_name in target_idx.classes:
+            return target_idx.classes[symbol_name]
+        if symbol_name in target_idx.re_exports:
+            seen = visited or set()
+            key = (target_idx.file_id, symbol_name)
+            if key in seen:
+                return None
+            seen.add(key)
+            mod_spec, level, orig_name = target_idx.re_exports[symbol_name]
+            if target_idx.language == "Python":
+                next_id, _, _ = self._indexer.resolve_python_target(
+                    target_idx.relative_path, level, mod_spec, orig_name, active_by_path
+                )
+            else:
+                next_id, _, _ = self._indexer.resolve_js_target(
+                    target_idx.relative_path, mod_spec, active_by_path, tsconfig=tsconfig
+                )
+            if next_id is not None and next_id in indices_by_id:
+                return self._resolve_signature_in_module(
+                    indices_by_id[next_id],
+                    orig_name,
+                    indices_by_id,
+                    active_by_path,
+                    tsconfig,
+                    seen,
+                )
+        return None
+
+    def _check_python_calls(
+        self,
+        mod_idx: ModuleIndex,
+        indices_by_id: dict[int, ModuleIndex],
+        active_by_path: dict[str, int],
+        findings: list[DetectedFinding],
+    ) -> None:
+        if mod_idx.parsed_tree is None:
+            return
+
+        # Build local callable & module-alias maps
+        callable_sigs: dict[str, FunctionSignature] = {}
+        callable_sigs.update(mod_idx.functions)
+        callable_sigs.update(mod_idx.classes)
+        module_aliases: dict[str, ModuleIndex] = {}
+
+        for imp in mod_idx.imports:
+            if imp.is_module_import:
+                tid, _, _ = self._indexer.resolve_python_target(
+                    mod_idx.relative_path, 0, imp.module_spec, None, active_by_path
+                )
+                if tid is not None and tid in indices_by_id:
+                    bound = imp.imported_names[0][1]
+                    module_aliases[bound] = indices_by_id[tid]
+            else:
+                for orig_name, alias in imp.imported_names:
+                    tid, _, _ = self._indexer.resolve_python_target(
+                        mod_idx.relative_path,
+                        imp.level,
+                        imp.module_spec,
+                        orig_name,
+                        active_by_path,
+                    )
+                    if tid is not None and tid in indices_by_id:
+                        sig = self._resolve_signature_in_module(
+                            indices_by_id[tid], orig_name, indices_by_id, active_by_path, None
+                        )
+                        if sig is not None:
+                            callable_sigs[alias] = sig
+
+        # Collect decorator nodes so we don't flag `@decorator` expressions
+        decorator_call_ids: set[int] = set()
+        for node in ast.walk(mod_idx.parsed_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    for sub in ast.walk(dec):
+                        if isinstance(sub, ast.Call):
+                            decorator_call_ids.add(id(sub))
+
+        for node in ast.walk(mod_idx.parsed_tree):
+            if not isinstance(node, ast.Call) or id(node) in decorator_call_ids:
+                continue
+            if any(isinstance(a, ast.Starred) for a in node.args):
+                continue
+            if any(kw.arg is None for kw in node.keywords):
+                continue
+
+            sig: Optional[FunctionSignature] = None
+            if isinstance(node.func, ast.Name):
+                sig = callable_sigs.get(node.func.id)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in module_aliases
+            ):
+                target_mod = module_aliases[node.func.value.id]
+                sig = self._resolve_signature_in_module(
+                    target_mod, node.func.attr, indices_by_id, active_by_path, None
+                )
+
+            if sig is None:
+                continue
+
+            num_pos = len(node.args)
+            kw_names = [kw.arg for kw in node.keywords if kw.arg is not None]
+
+            # 1. Too many positional arguments
+            if sig.max_positional is not None and num_pos > sig.max_positional:
+                findings.append(
+                    DetectedFinding(
+                        rule_id="PY013",
+                        title=f"Too many positional arguments in call to '{sig.name}()'",
+                        description=f"'{sig.name}()' accepts at most {sig.max_positional} positional argument(s), but {num_pos} were given.",
+                        severity="high",
+                        category="semantic",
+                        line_start=node.lineno,
+                        line_end=getattr(node, "end_lineno", node.lineno),
+                        column_number=node.col_offset + 1,
+                        confidence=0.95,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Remove extra positional arguments or pass them by keyword if supported by '{sig.name}()'.",
+                    )
+                )
+                continue
+
+            # 2. Duplicate or unexpected keyword arguments
+            kw_by_pos = set(sig.positional_names[sig.posonly_count : num_pos])
+            valid_kw_targets = set(sig.positional_names[sig.posonly_count :]) | set(sig.kwonly_names)
+            seen_kws: set[str] = set()
+            bad_kw = False
+            for kw_name in kw_names:
+                if kw_name in seen_kws or kw_name in kw_by_pos:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="PY013",
+                            title=f"Multiple values for argument '{kw_name}' in '{sig.name}()'",
+                            description=f"Argument '{kw_name}' is supplied more than once when calling '{sig.name}()'.",
+                            severity="high",
+                            category="semantic",
+                            line_start=node.lineno,
+                            line_end=getattr(node, "end_lineno", node.lineno),
+                            column_number=node.col_offset + 1,
+                            confidence=0.95,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Pass '{kw_name}' only once in the call to '{sig.name}()'.",
+                        )
+                    )
+                    bad_kw = True
+                    break
+                seen_kws.add(kw_name)
+                if not sig.has_kwargs and kw_name not in valid_kw_targets:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="PY013",
+                            title=f"Unexpected keyword argument '{kw_name}' in '{sig.name}()'",
+                            description=f"'{sig.name}()' does not accept keyword argument '{kw_name}'.",
+                            severity="high",
+                            category="semantic",
+                            line_start=node.lineno,
+                            line_end=getattr(node, "end_lineno", node.lineno),
+                            column_number=node.col_offset + 1,
+                            confidence=0.95,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Remove '{kw_name}' or match a valid parameter of '{sig.name}()'.",
+                        )
+                    )
+                    bad_kw = True
+                    break
+            if bad_kw:
+                continue
+
+            # 3. Missing required positional or keyword-only arguments
+            missing_pos = [
+                pname
+                for pname in sig.positional_names[num_pos : sig.min_positional]
+                if pname not in seen_kws
+            ]
+            missing_kwonly = [k for k in sig.required_kwonly if k not in seen_kws]
+            missing_all = missing_pos + missing_kwonly
+            if missing_all:
+                findings.append(
+                    DetectedFinding(
+                        rule_id="PY013",
+                        title=f"Missing required argument(s) in call to '{sig.name}()'",
+                        description=f"Call to '{sig.name}()' is missing required argument(s): {', '.join(missing_all)}.",
+                        severity="high",
+                        category="semantic",
+                        line_start=node.lineno,
+                        line_end=getattr(node, "end_lineno", node.lineno),
+                        column_number=node.col_offset + 1,
+                        confidence=0.95,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Supply required argument(s) ({', '.join(missing_all)}) to '{sig.name}()'.",
+                    )
+                )
+
+    def _check_js_ts_calls(
+        self,
+        mod_idx: ModuleIndex,
+        indices_by_id: dict[int, ModuleIndex],
+        active_by_path: dict[str, int],
+        tsconfig: Optional[TsConfigPaths],
+        findings: list[DetectedFinding],
+    ) -> None:
+        if mod_idx.masked_code is None:
+            return
+
+        fixed_sigs: dict[str, FunctionSignature] = {
+            name: sig for name, sig in mod_idx.functions.items() if sig.is_fixed_arity
+        }
+        for imp in mod_idx.imports:
+            if imp.is_type_only or imp.is_dynamic or imp.is_namespace:
+                continue
+            tid, _, _ = self._indexer.resolve_js_target(
+                mod_idx.relative_path, imp.module_spec, active_by_path, tsconfig=tsconfig
+            )
+            if tid is None or tid not in indices_by_id:
+                continue
+            target_idx = indices_by_id[tid]
+            for orig_name, alias in imp.imported_names:
+                lookup = orig_name
+                if orig_name == "default":
+                    # Only map default if target has a single fixed-arity default function matching
+                    continue
+                sig = self._resolve_signature_in_module(
+                    target_idx, lookup, indices_by_id, active_by_path, tsconfig
+                )
+                if sig is not None and sig.is_fixed_arity:
+                    fixed_sigs[alias] = sig
+
+        if not fixed_sigs:
+            return
+
+        masked = mod_idx.masked_code
+        # Match bare identifier calls `fn(` not preceded by `.` or `function `
+        call_re = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(")
+        for m in call_re.finditer(masked):
+            fn_name = m.group(1)
+            sig = fixed_sigs.get(fn_name)
+            if sig is None:
+                continue
+            # Skip function declaration header itself
+            prefix_slice = masked[max(0, m.start() - 20) : m.start()]
+            if re.search(r"\bfunction\s+$", prefix_slice):
+                continue
+            lineno = masked[: m.start()].count("\n") + 1
+            if lineno == sig.line_start and fn_name in mod_idx.functions:
+                continue
+            open_paren_idx = m.end() - 1
+            actual_args = _count_js_call_args(masked, open_paren_idx)
+            if actual_args is None:
+                continue
+            if actual_args != sig.min_positional:
+                findings.append(
+                    DetectedFinding(
+                        rule_id="SEM001",
+                        title=f"Function '{fn_name}()' argument count mismatch",
+                        description=f"'{fn_name}()' expects {sig.min_positional} argument(s), but {actual_args} were passed.",
+                        severity="medium",
+                        category="semantic",
+                        line_start=lineno,
+                        line_end=lineno,
+                        column_number=1,
+                        confidence=0.85,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Pass {sig.min_positional} argument(s) to '{fn_name}()'.",
+                    )
+                )
 
     def analyze_dependencies(
         self,
@@ -89,102 +471,259 @@ class ProjectGraphService:
         *,
         target_file_ids: Optional[set[int]] = None,
         is_full_project: bool = True,
+        tsconfig_text: Optional[str] = None,
     ) -> tuple[dict[int, list[DetectedFinding]], dict[int, set[int]]]:
         """
-        Return (findings_by_file_id, dependency_edges).
+        Build ModuleIndex for available files and emit cross-file + semantic findings.
 
-        When `target_file_ids` is set (selected-file analysis), only emits findings
-        for files in `target_file_ids` and skips project-wide cycle findings.
+        When `target_file_ids` is provided (selected-file mode), findings are emitted
+        ONLY for files in `target_file_ids` while neighbor files in `source_by_file_id`
+        are used strictly as read-only symbol context.
         """
         active_by_path: dict[str, int] = {
             pf.relative_path.replace("\\", "/"): pf.id for pf in all_active_files
         }
         pf_by_id: dict[int, ProjectFile] = {pf.id: pf for pf in all_active_files}
+        tsconfig = parse_tsconfig_json(tsconfig_text) if tsconfig_text else None
+
+        # Parse each available file once into ModuleIndex
+        indices_by_id: dict[int, ModuleIndex] = {}
+        for pf in all_active_files:
+            src = source_by_file_id.get(pf.id)
+            if src is not None:
+                indices_by_id[pf.id] = self._indexer.build_module_index(pf, src)
+
         edges: dict[int, set[int]] = defaultdict(set)
         edge_lines: dict[tuple[int, int], int] = {}
         findings_by_file: dict[int, list[DetectedFinding]] = defaultdict(list)
+
+        # Track referenced exported symbols across the project for GRAPH004
+        referenced_exports: dict[int, set[str]] = defaultdict(set)
+        wildcard_or_ns_consumers: set[int] = set()
 
         files_to_inspect = (
             [pf for pf in all_active_files if pf.id in target_file_ids]
             if target_file_ids is not None
             else all_active_files
         )
+        inspect_ids = {pf.id for pf in files_to_inspect}
 
-        for pf in files_to_inspect:
-            source = source_by_file_id.get(pf.id)
-            if source is None:
+        # Step 1: Import resolution, GRAPH001, GRAPH003, and dependency graph edges
+        for pf in all_active_files:
+            mod_idx = indices_by_id.get(pf.id)
+            if mod_idx is None or mod_idx.parse_failed:
                 continue
-            lang = pf.language or ""
+            emit_for_this_file = pf.id in inspect_ids
 
-            if lang == "Python":
-                try:
-                    tree = ast.parse(source)
-                except SyntaxError:
-                    continue
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ImportFrom) and node.level >= 1:
-                        names = [a.name for a in node.names if a.name != "*"]
-                        target_id, expected = _resolve_python_relative_import(
-                            pf.relative_path,
-                            node.level,
-                            node.module,
-                            names,
-                            active_by_path,
+            for imp in mod_idx.imports:
+                if mod_idx.language == "Python":
+                    if imp.is_module_import:
+                        tid, expected, is_local = self._indexer.resolve_python_target(
+                            mod_idx.relative_path, 0, imp.module_spec, None, active_by_path
                         )
-                        if target_id is None:
+                        if is_local and tid is None and emit_for_this_file and not imp.is_conditional:
+                            findings_by_file[pf.id].append(
+                                DetectedFinding(
+                                    rule_id="GRAPH001",
+                                    title=f"Missing local module '{expected}'",
+                                    description=f"Import '{imp.module_spec}' in '{mod_idx.relative_path}' does not match an active file in the project.",
+                                    severity="medium",
+                                    category="dependency",
+                                    line_start=imp.line_start,
+                                    line_end=imp.line_start,
+                                    column_number=1,
+                                    confidence=0.9,
+                                    detection_source="Static Analysis",
+                                    suggested_resolution=f"Verify module path '{imp.module_spec}'.",
+                                )
+                            )
+                        elif tid is not None:
+                            wildcard_or_ns_consumers.add(tid)
+                            if tid != pf.id and not imp.is_conditional:
+                                edges[pf.id].add(tid)
+                                edge_lines.setdefault((pf.id, tid), imp.line_start)
+                        continue
+
+                    # `from ... import ...`
+                    # Case A: `from . import a, b` (module_spec == "" and level >= 1)
+                    if imp.level >= 1 and not imp.module_spec:
+                        for orig_name, _ in imp.imported_names:
+                            tid, expected, _ = self._indexer.resolve_python_target(
+                                mod_idx.relative_path, imp.level, "", orig_name, active_by_path
+                            )
+                            if tid is None:
+                                if emit_for_this_file and not imp.is_conditional:
+                                    findings_by_file[pf.id].append(
+                                        DetectedFinding(
+                                            rule_id="GRAPH001",
+                                            title=f"Missing relative import target '{expected}'",
+                                            description=f"Relative import '{orig_name}' in '{mod_idx.relative_path}' was not found among active project files.",
+                                            severity="medium",
+                                            category="dependency",
+                                            line_start=imp.line_start,
+                                            line_end=imp.line_start,
+                                            column_number=1,
+                                            confidence=0.9,
+                                            detection_source="Static Analysis",
+                                            suggested_resolution=f"Verify relative import '{orig_name}' or create '{expected}'.",
+                                        )
+                                    )
+                            else:
+                                wildcard_or_ns_consumers.add(tid)
+                                if tid != pf.id and not imp.is_conditional:
+                                    edges[pf.id].add(tid)
+                                    edge_lines.setdefault((pf.id, tid), imp.line_start)
+                        continue
+
+                    # Case B: `from pkg.mod import x, y` or `from .mod import x, y`
+                    tid, expected, is_local = self._indexer.resolve_python_target(
+                        mod_idx.relative_path, imp.level, imp.module_spec, None, active_by_path
+                    )
+                    if not is_local:
+                        continue
+                    if tid is None:
+                        if emit_for_this_file and not imp.is_conditional:
                             findings_by_file[pf.id].append(
                                 DetectedFinding(
                                     rule_id="GRAPH001",
                                     title=f"Missing relative import target '{expected}'",
-                                    description=f"Relative import in '{pf.relative_path}' references '{expected}', which was not found among active project files.",
+                                    description=f"Import '{imp.module_spec}' in '{mod_idx.relative_path}' references '{expected}', which was not found among active project files.",
                                     severity="medium",
                                     category="dependency",
-                                    line_start=node.lineno,
-                                    line_end=node.lineno,
+                                    line_start=imp.line_start,
+                                    line_end=imp.line_start,
                                     column_number=1,
                                     confidence=0.9,
                                     detection_source="Static Analysis",
-                                    suggested_resolution=f"Verify the relative import path or create '{expected}'.",
+                                    suggested_resolution=f"Verify the import path or create '{expected}'.",
                                 )
                             )
-                        elif target_id != pf.id:
-                            edges[pf.id].add(target_id)
-                            edge_lines.setdefault((pf.id, target_id), node.lineno)
-
-            elif lang in ("JavaScript", "TypeScript"):
-                masked_code, _, syntax_err = scan_js_tokens(source, lang, "GRAPH_LEX")
-                if syntax_err is not None:
-                    continue
-                for match in _JS_REL_IMPORT_RE.finditer(source):
-                    # Ensure the import/export/require keyword itself is executable code (not inside comment/string)
-                    if masked_code[match.start()] == " ":
                         continue
-                    spec = match.group("spec")
-                    lineno = source[: match.start()].count("\n") + 1
-                    target_id, _ = _resolve_js_relative_import(
-                        pf.relative_path, spec, active_by_path
-                    )
-                    if target_id is None:
-                        findings_by_file[pf.id].append(
-                            DetectedFinding(
-                                rule_id="GRAPH001",
-                                title=f"Missing relative import target '{spec}'",
-                                description=f"Relative import '{spec}' in '{pf.relative_path}' does not match any active file in the project.",
-                                severity="medium",
-                                category="dependency",
-                                line_start=lineno,
-                                line_end=lineno,
-                                column_number=1,
-                                confidence=0.9,
-                                detection_source="Static Analysis",
-                                suggested_resolution=f"Fix the relative import path '{spec}' or add the target module.",
-                            )
-                        )
-                    elif target_id != pf.id:
-                        edges[pf.id].add(target_id)
-                        edge_lines.setdefault((pf.id, target_id), lineno)
 
-        # Circular import detection (full-project analysis only)
+                    if tid != pf.id and not imp.is_conditional:
+                        edges[pf.id].add(tid)
+                        edge_lines.setdefault((pf.id, tid), imp.line_start)
+
+                    target_idx = indices_by_id.get(tid)
+                    if target_idx is not None:
+                        for orig_name, _ in imp.imported_names:
+                            referenced_exports[tid].add(orig_name)
+                            if not emit_for_this_file or imp.is_conditional:
+                                continue
+                            found, uncertain = self._resolve_symbol_in_module(
+                                target_idx, orig_name, indices_by_id, active_by_path, tsconfig
+                            )
+                            if not found and not uncertain:
+                                findings_by_file[pf.id].append(
+                                    DetectedFinding(
+                                        rule_id="GRAPH003",
+                                        title=f"Missing imported symbol '{orig_name}' from '{target_idx.relative_path}'",
+                                        description=f"'{mod_idx.relative_path}' imports '{orig_name}' from '{target_idx.relative_path}', but '{orig_name}' is not exported there.",
+                                        severity="high",
+                                        category="dependency",
+                                        line_start=imp.line_start,
+                                        line_end=imp.line_start,
+                                        column_number=1,
+                                        confidence=0.9,
+                                        detection_source="Static Analysis",
+                                        suggested_resolution=f"Export '{orig_name}' from '{target_idx.relative_path}' or fix the imported symbol name.",
+                                    )
+                                )
+
+                elif mod_idx.language in ("JavaScript", "TypeScript"):
+                    tid, _, is_local = self._indexer.resolve_js_target(
+                        mod_idx.relative_path, imp.module_spec, active_by_path, tsconfig=tsconfig
+                    )
+                    if not is_local:
+                        continue
+                    if tid is None:
+                        if emit_for_this_file and not imp.is_dynamic:
+                            findings_by_file[pf.id].append(
+                                DetectedFinding(
+                                    rule_id="GRAPH001",
+                                    title=f"Missing relative import target '{imp.module_spec}'",
+                                    description=f"Import '{imp.module_spec}' in '{mod_idx.relative_path}' does not match any active file in the project.",
+                                    severity="medium",
+                                    category="dependency",
+                                    line_start=imp.line_start,
+                                    line_end=imp.line_start,
+                                    column_number=1,
+                                    confidence=0.9,
+                                    detection_source="Static Analysis",
+                                    suggested_resolution=f"Fix the import path '{imp.module_spec}' or add the target module.",
+                                )
+                            )
+                        continue
+
+                    if tid != pf.id and not imp.is_type_only and not imp.is_dynamic:
+                        edges[pf.id].add(tid)
+                        edge_lines.setdefault((pf.id, tid), imp.line_start)
+
+                    if imp.is_namespace or imp.is_dynamic:
+                        wildcard_or_ns_consumers.add(tid)
+
+                    target_idx = indices_by_id.get(tid)
+                    if target_idx is not None:
+                        for orig_name, _ in imp.imported_names:
+                            if orig_name == "*":
+                                wildcard_or_ns_consumers.add(tid)
+                                continue
+                            referenced_exports[tid].add(orig_name)
+                            if not emit_for_this_file or imp.is_dynamic or imp.is_type_only:
+                                continue
+                            if orig_name == "default":
+                                if not target_idx.default_export and not target_idx.parse_failed and not target_idx.has_dynamic_exports:
+                                    findings_by_file[pf.id].append(
+                                        DetectedFinding(
+                                            rule_id="GRAPH003",
+                                            title=f"Missing default export in '{target_idx.relative_path}'",
+                                            description=f"'{mod_idx.relative_path}' imports default from '{target_idx.relative_path}', which has no default export.",
+                                            severity="high",
+                                            category="dependency",
+                                            line_start=imp.line_start,
+                                            line_end=imp.line_start,
+                                            column_number=1,
+                                            confidence=0.9,
+                                            detection_source="Static Analysis",
+                                            suggested_resolution=f"Add a default export to '{target_idx.relative_path}' or use a named import.",
+                                        )
+                                    )
+                            else:
+                                found, uncertain = self._resolve_symbol_in_module(
+                                    target_idx, orig_name, indices_by_id, active_by_path, tsconfig
+                                )
+                                if not found and not uncertain:
+                                    findings_by_file[pf.id].append(
+                                        DetectedFinding(
+                                            rule_id="GRAPH003",
+                                            title=f"Missing imported symbol '{orig_name}' from '{target_idx.relative_path}'",
+                                            description=f"'{mod_idx.relative_path}' imports '{orig_name}' from '{target_idx.relative_path}', which does not export '{orig_name}'.",
+                                            severity="high",
+                                            category="dependency",
+                                            line_start=imp.line_start,
+                                            line_end=imp.line_start,
+                                            column_number=1,
+                                            confidence=0.9,
+                                            detection_source="Static Analysis",
+                                            suggested_resolution=f"Export '{orig_name}' from '{target_idx.relative_path}' or fix the import name.",
+                                        )
+                                    )
+
+        # Step 2: Semantic function call checks (only for target files)
+        for pf in files_to_inspect:
+            mod_idx = indices_by_id.get(pf.id)
+            if mod_idx is None or mod_idx.parse_failed:
+                continue
+            if mod_idx.language == "Python":
+                self._check_python_calls(
+                    mod_idx, indices_by_id, active_by_path, findings_by_file[pf.id]
+                )
+            elif mod_idx.language in ("JavaScript", "TypeScript"):
+                self._check_js_ts_calls(
+                    mod_idx, indices_by_id, active_by_path, tsconfig, findings_by_file[pf.id]
+                )
+
+        # Step 3: Circular import detection & GRAPH004 unused exports (full-project analysis only)
         if is_full_project and edges:
             reported_cycles: set[tuple[int, int]] = set()
             visited: set[int] = set()
@@ -229,5 +768,62 @@ class ProjectGraphService:
             for fid in sorted(edges.keys()):
                 if fid not in visited:
                     _dfs(fid)
+
+        if is_full_project and edges:
+            for pf in all_active_files:
+                mod_idx = indices_by_id.get(pf.id)
+                if (
+                    mod_idx is None
+                    or mod_idx.parse_failed
+                    or pf.id in wildcard_or_ns_consumers
+                    or pf.id not in referenced_exports
+                    or _is_test_or_entrypoint(mod_idx.relative_path)
+                    or mod_idx.has_all
+                    or mod_idx.has_wildcard_reexport
+                    or mod_idx.has_dynamic_exports
+                    or mod_idx.has_getattr
+                ):
+                    continue
+                used_by_others = referenced_exports.get(pf.id, set())
+                if mod_idx.default_export and "default" not in used_by_others:
+                    findings_by_file[pf.id].append(
+                        DetectedFinding(
+                            rule_id="GRAPH004",
+                            title="Unused exported symbol 'default'",
+                            description=f"Default export in '{mod_idx.relative_path}' is not imported by any project file.",
+                            severity="informational",
+                            category="dead-code",
+                            line_start=1,
+                            line_end=1,
+                            column_number=1,
+                            confidence=0.8,
+                            detection_source="Static Analysis",
+                            suggested_resolution="Verify whether the default export is part of an external API or can be removed.",
+                        )
+                    )
+                for sym in sorted(mod_idx.exports):
+                    if (
+                        sym.startswith("_")
+                        or sym in used_by_others
+                        or sym in mod_idx.referenced_names
+                    ):
+                        continue
+                    sig = mod_idx.functions.get(sym) or mod_idx.classes.get(sym)
+                    lineno = sig.line_start if sig else 1
+                    findings_by_file[pf.id].append(
+                        DetectedFinding(
+                            rule_id="GRAPH004",
+                            title=f"Unused exported symbol '{sym}'",
+                            description=f"Exported symbol '{sym}' in '{mod_idx.relative_path}' is not imported by any project file or referenced internally.",
+                            severity="informational",
+                            category="dead-code",
+                            line_start=lineno,
+                            line_end=lineno,
+                            column_number=1,
+                            confidence=0.8,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Verify whether '{sym}' is part of an external API or can be removed.",
+                        )
+                    )
 
         return dict(findings_by_file), dict(edges)

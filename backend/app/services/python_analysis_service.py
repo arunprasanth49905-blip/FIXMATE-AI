@@ -362,6 +362,158 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     suggested_resolution=f"Define '{name}' or import it before referencing it.",
                 )
 
+        self._check_read_before_assignment(node, fn_scope)
+
+    def _check_read_before_assignment(
+        self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef, fn_scope: _Scope
+    ) -> None:
+        """Detect local variables confidently read before their first assignment in a function."""
+        local_vars = (
+            set(fn_scope.defined.keys())
+            - fn_scope.params
+            - fn_scope.globals_decl
+            - fn_scope.nonlocals_decl
+        )
+        if not local_vars:
+            return
+
+        reported: set[str] = set()
+
+        def _expr_reads(expr: Optional[ast.AST], assigned: set[str]) -> None:
+            if expr is None:
+                return
+            if isinstance(expr, ast.Lambda):
+                for d in expr.args.defaults:
+                    _expr_reads(d, assigned)
+                for kd in expr.args.kw_defaults:
+                    _expr_reads(kd, assigned)
+                return
+            if isinstance(expr, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in expr.decorator_list:
+                    _expr_reads(dec, assigned)
+                for d in expr.args.defaults:
+                    _expr_reads(d, assigned)
+                for kd in expr.args.kw_defaults:
+                    _expr_reads(kd, assigned)
+                return
+            if isinstance(expr, ast.ClassDef):
+                for dec in expr.decorator_list:
+                    _expr_reads(dec, assigned)
+                for base in expr.bases:
+                    _expr_reads(base, assigned)
+                for kw in expr.keywords:
+                    _expr_reads(kw.value, assigned)
+                return
+            if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
+                if (
+                    expr.id in local_vars
+                    and expr.id not in assigned
+                    and expr.id not in reported
+                ):
+                    reported.add(expr.id)
+                    self._add(
+                        rule_id="PY014",
+                        title=f"Local variable '{expr.id}' read before assignment",
+                        description=f"Local variable '{expr.id}' in '{fn_node.name}' is referenced before it is assigned, which may raise UnboundLocalError.",
+                        severity="medium",
+                        category="logic-bug",
+                        node=expr,
+                        confidence=0.9,
+                        suggested_resolution=f"Assign '{expr.id}' before reading it or pass it as a parameter.",
+                    )
+                return
+            for child in ast.iter_child_nodes(expr):
+                _expr_reads(child, assigned)
+
+        def _bind_target(target: Optional[ast.AST], assigned: set[str]) -> None:
+            if target is None:
+                return
+            for sub in ast.walk(target):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    assigned.add(sub.id)
+
+        def _walk_block(stmts: list[ast.stmt], assigned: set[str]) -> set[str]:
+            cur = set(assigned)
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    cur.add(stmt.name)
+                    continue
+                if isinstance(stmt, ast.Assign):
+                    _expr_reads(stmt.value, cur)
+                    for t in stmt.targets:
+                        _bind_target(t, cur)
+                elif isinstance(stmt, ast.AnnAssign):
+                    _expr_reads(stmt.value, cur)
+                    if stmt.value is not None:
+                        _bind_target(stmt.target, cur)
+                elif isinstance(stmt, ast.AugAssign):
+                    _expr_reads(stmt.value, cur)
+                    if isinstance(stmt.target, ast.Name) and stmt.target.id in local_vars and stmt.target.id not in cur and stmt.target.id not in reported:
+                        reported.add(stmt.target.id)
+                        self._add(
+                            rule_id="PY014",
+                            title=f"Local variable '{stmt.target.id}' read before assignment",
+                            description=f"Local variable '{stmt.target.id}' in '{fn_node.name}' is referenced before it is assigned.",
+                            severity="medium",
+                            category="logic-bug",
+                            node=stmt.target,
+                            confidence=0.9,
+                            suggested_resolution=f"Initialize '{stmt.target.id}' before augmented assignment.",
+                        )
+                    _bind_target(stmt.target, cur)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _expr_reads(stmt.iter, cur)
+                    _bind_target(stmt.target, cur)
+                    cur |= _walk_block(stmt.body, cur)
+                    cur |= _walk_block(stmt.orelse, cur)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        _expr_reads(item.context_expr, cur)
+                        _bind_target(item.optional_vars, cur)
+                    cur |= _walk_block(stmt.body, cur)
+                elif isinstance(stmt, ast.If):
+                    _expr_reads(stmt.test, cur)
+                    then_set = _walk_block(stmt.body, cur)
+                    else_set = _walk_block(stmt.orelse, cur)
+                    cur = cur | then_set | else_set
+                elif isinstance(stmt, ast.While):
+                    _expr_reads(stmt.test, cur)
+                    cur |= _walk_block(stmt.body, cur)
+                    cur |= _walk_block(stmt.orelse, cur)
+                elif isinstance(stmt, ast.Try):
+                    cur |= _walk_block(stmt.body, cur)
+                    for h in stmt.handlers:
+                        h_assigned = set(cur)
+                        if h.name:
+                            h_assigned.add(h.name)
+                        cur |= _walk_block(h.body, h_assigned)
+                    cur |= _walk_block(stmt.orelse, cur)
+                    cur |= _walk_block(stmt.finalbody, cur)
+                elif isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        cur.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        if alias.name != "*":
+                            cur.add(alias.asname or alias.name)
+                elif isinstance(stmt, ast.Match):
+                    _expr_reads(stmt.subject, cur)
+                    for case in stmt.cases:
+                        case_assigned = set(cur)
+                        for sub in ast.walk(case.pattern):
+                            if isinstance(sub, (ast.MatchAs, ast.MatchStar)) and sub.name:
+                                case_assigned.add(sub.name)
+                            elif isinstance(sub, ast.MatchMapping) and sub.rest:
+                                case_assigned.add(sub.rest)
+                        if case.guard is not None:
+                            _expr_reads(case.guard, case_assigned)
+                        cur |= _walk_block(case.body, case_assigned)
+                else:
+                    _expr_reads(stmt, cur)
+            return cur
+
+        _walk_block(fn_node.body, set(fn_scope.params) | fn_scope.globals_decl | fn_scope.nonlocals_decl)
+
     def _visit_comprehension(
         self, generators: list[ast.comprehension], element_nodes: list[ast.AST]
     ) -> None:
