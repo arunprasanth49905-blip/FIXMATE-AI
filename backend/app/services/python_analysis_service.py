@@ -432,12 +432,19 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                     assigned.add(sub.id)
 
-        def _walk_block(stmts: list[ast.stmt], assigned: set[str]) -> set[str]:
+        def _walk_block(stmts: list[ast.stmt], assigned: set[str]) -> tuple[set[str], bool]:
             cur = set(assigned)
             for stmt in stmts:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     cur.add(stmt.name)
                     continue
+                if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                    if isinstance(stmt, ast.Return):
+                        _expr_reads(stmt.value, cur)
+                    elif isinstance(stmt, ast.Raise):
+                        _expr_reads(stmt.exc, cur)
+                        _expr_reads(stmt.cause, cur)
+                    return cur, True
                 if isinstance(stmt, ast.Assign):
                     _expr_reads(stmt.value, cur)
                     for t in stmt.targets:
@@ -463,32 +470,61 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     _bind_target(stmt.target, cur)
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     _expr_reads(stmt.iter, cur)
-                    _bind_target(stmt.target, cur)
-                    cur |= _walk_block(stmt.body, cur)
-                    cur |= _walk_block(stmt.orelse, cur)
+                    loop_cur = set(cur)
+                    _bind_target(stmt.target, loop_cur)
+                    body_set, _ = _walk_block(stmt.body, loop_cur)
+                    else_set, else_term = _walk_block(stmt.orelse, cur)
+                    if not else_term and stmt.orelse:
+                        cur = cur & else_set | cur
+                    _ = body_set
                 elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                     for item in stmt.items:
                         _expr_reads(item.context_expr, cur)
                         _bind_target(item.optional_vars, cur)
-                    cur |= _walk_block(stmt.body, cur)
+                    cur, body_term = _walk_block(stmt.body, cur)
+                    if body_term:
+                        return cur, True
                 elif isinstance(stmt, ast.If):
                     _expr_reads(stmt.test, cur)
-                    then_set = _walk_block(stmt.body, cur)
-                    else_set = _walk_block(stmt.orelse, cur)
-                    cur = cur | then_set | else_set
+                    then_set, then_term = _walk_block(stmt.body, cur)
+                    else_set, else_term = _walk_block(stmt.orelse, cur)
+                    if then_term and else_term:
+                        return cur, True
+                    if then_term:
+                        cur = else_set
+                    elif else_term:
+                        cur = then_set
+                    else:
+                        cur = then_set & else_set
                 elif isinstance(stmt, ast.While):
                     _expr_reads(stmt.test, cur)
-                    cur |= _walk_block(stmt.body, cur)
-                    cur |= _walk_block(stmt.orelse, cur)
+                    _walk_block(stmt.body, cur)
+                    _walk_block(stmt.orelse, cur)
                 elif isinstance(stmt, ast.Try):
-                    cur |= _walk_block(stmt.body, cur)
+                    body_set, body_term = _walk_block(stmt.body, cur)
+                    surviving: list[set[str]] = []
+                    if not body_term:
+                        if stmt.orelse:
+                            or_set, or_term = _walk_block(stmt.orelse, body_set)
+                            if not or_term:
+                                surviving.append(or_set)
+                        else:
+                            surviving.append(body_set)
                     for h in stmt.handlers:
                         h_assigned = set(cur)
                         if h.name:
                             h_assigned.add(h.name)
-                        cur |= _walk_block(h.body, h_assigned)
-                    cur |= _walk_block(stmt.orelse, cur)
-                    cur |= _walk_block(stmt.finalbody, cur)
+                        h_set, h_term = _walk_block(h.body, h_assigned)
+                        if not h_term:
+                            surviving.append(h_set)
+                    if surviving:
+                        merged = set(surviving[0])
+                        for s in surviving[1:]:
+                            merged &= s
+                        cur = merged
+                    cur, fin_term = _walk_block(stmt.finalbody, cur)
+                    if (not surviving and not stmt.finalbody) or fin_term:
+                        return cur, True
                 elif isinstance(stmt, ast.Import):
                     for alias in stmt.names:
                         cur.add(alias.asname or alias.name.split(".")[0])
@@ -498,6 +534,8 @@ class _PythonASTVisitor(ast.NodeVisitor):
                             cur.add(alias.asname or alias.name)
                 elif isinstance(stmt, ast.Match):
                     _expr_reads(stmt.subject, cur)
+                    case_sets: list[set[str]] = []
+                    all_term = bool(stmt.cases)
                     for case in stmt.cases:
                         case_assigned = set(cur)
                         for sub in ast.walk(case.pattern):
@@ -507,10 +545,20 @@ class _PythonASTVisitor(ast.NodeVisitor):
                                 case_assigned.add(sub.rest)
                         if case.guard is not None:
                             _expr_reads(case.guard, case_assigned)
-                        cur |= _walk_block(case.body, case_assigned)
+                        c_set, c_term = _walk_block(case.body, case_assigned)
+                        if not c_term:
+                            all_term = False
+                            case_sets.append(c_set)
+                    if all_term and stmt.cases:
+                        return cur, True
+                    if case_sets:
+                        merged = set(case_sets[0])
+                        for s in case_sets[1:]:
+                            merged &= s
+                        cur |= merged
                 else:
                     _expr_reads(stmt, cur)
-            return cur
+            return cur, False
 
         _walk_block(fn_node.body, set(fn_scope.params) | fn_scope.globals_decl | fn_scope.nonlocals_decl)
 
@@ -806,6 +854,145 @@ class _PythonASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _stmt_always_terminates(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    if isinstance(stmt, ast.If):
+        return (
+            bool(stmt.orelse)
+            and any(_stmt_always_terminates(s) for s in stmt.body)
+            and any(_stmt_always_terminates(s) for s in stmt.orelse)
+        )
+    if isinstance(stmt, ast.Try):
+        if stmt.finalbody and any(_stmt_always_terminates(s) for s in stmt.finalbody):
+            return True
+        body_term = any(_stmt_always_terminates(s) for s in stmt.body)
+        handlers_term = bool(stmt.handlers) and all(
+            any(_stmt_always_terminates(s) for s in h.body) for h in stmt.handlers
+        )
+        return body_term and handlers_term
+    return False
+
+
+def _check_unreachable_statements(stmts: list[ast.stmt], findings: list[DetectedFinding]) -> None:
+    """Detect unreachable statements after exhaustive if/try termination (PY011 supplement)."""
+    terminated_non_simple = False
+    for stmt in stmts:
+        if terminated_non_simple:
+            findings.append(
+                DetectedFinding(
+                    rule_id="PY011",
+                    title="Unreachable code after terminal statement",
+                    description="Statement follows an exhaustive terminating branch and will never execute.",
+                    severity="low",
+                    category="dead-code",
+                    line_start=stmt.lineno,
+                    line_end=getattr(stmt, "end_lineno", stmt.lineno),
+                    column_number=stmt.col_offset + 1,
+                    confidence=0.9,
+                    detection_source="Static Analysis",
+                    suggested_resolution="Remove the unreachable statement or restructure the control flow.",
+                )
+            )
+            break
+
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _check_unreachable_statements(stmt.body, findings)
+        elif isinstance(stmt, ast.If):
+            _check_unreachable_statements(stmt.body, findings)
+            _check_unreachable_statements(stmt.orelse, findings)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            _check_unreachable_statements(stmt.body, findings)
+            _check_unreachable_statements(stmt.orelse, findings)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            _check_unreachable_statements(stmt.body, findings)
+        elif isinstance(stmt, ast.Try):
+            _check_unreachable_statements(stmt.body, findings)
+            for h in stmt.handlers:
+                _check_unreachable_statements(h.body, findings)
+            _check_unreachable_statements(stmt.orelse, findings)
+            _check_unreachable_statements(stmt.finalbody, findings)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                _check_unreachable_statements(case.body, findings)
+
+        # Simple terminal statements (return/raise/break/continue) are already handled by _check_unreachable_in_block
+        if not isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)) and _stmt_always_terminates(stmt):
+            terminated_non_simple = True
+
+
+def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding]) -> None:
+    """Detect standalone calls to known local async functions without await (PY016)."""
+    async_funcs: set[str] = set()
+    class_async_methods: dict[str, set[str]] = {}
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AsyncFunctionDef) and not stmt.decorator_list:
+            async_funcs.add(stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            mset: set[str] = set()
+            for item in stmt.body:
+                if isinstance(item, ast.AsyncFunctionDef) and not item.decorator_list:
+                    mset.add(item.name)
+            if mset:
+                class_async_methods[stmt.name] = mset
+
+    if not async_funcs and not class_async_methods:
+        return
+
+    def _scan_stmts(stmts: list[ast.stmt], *, current_class: Optional[str] = None) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_stmts(stmt.body, current_class=current_class)
+            elif isinstance(stmt, ast.ClassDef):
+                _scan_stmts(stmt.body, current_class=stmt.name)
+            elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                target_name: Optional[str] = None
+                if isinstance(call.func, ast.Name) and call.func.id in async_funcs:
+                    target_name = call.func.id
+                elif (
+                    current_class
+                    and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "self"
+                    and call.func.attr in class_async_methods.get(current_class, ())
+                ):
+                    target_name = call.func.attr
+                if target_name:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="PY015",
+                            title=f"Coroutine '{target_name}()' called without await",
+                            description=f"Async function '{target_name}()' is called as a standalone statement without 'await', so the coroutine never executes.",
+                            severity="high",
+                            category="async-bug",
+                            line_start=call.lineno,
+                            line_end=getattr(call, "end_lineno", call.lineno),
+                            column_number=call.col_offset + 1,
+                            confidence=0.9,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Await the call ('await {target_name}(...)') or schedule it explicitly as a task.",
+                        )
+                    )
+            elif isinstance(stmt, ast.If):
+                _scan_stmts(stmt.body, current_class=current_class)
+                _scan_stmts(stmt.orelse, current_class=current_class)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                _scan_stmts(stmt.body, current_class=current_class)
+                _scan_stmts(stmt.orelse, current_class=current_class)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                _scan_stmts(stmt.body, current_class=current_class)
+            elif isinstance(stmt, ast.Try):
+                _scan_stmts(stmt.body, current_class=current_class)
+                for h in stmt.handlers:
+                    _scan_stmts(h.body, current_class=current_class)
+                _scan_stmts(stmt.orelse, current_class=current_class)
+                _scan_stmts(stmt.finalbody, current_class=current_class)
+
+    _scan_stmts(tree.body)
+
+
 class PythonAnalysisService:
     """Runs safe, scope-aware AST static analysis on Python source code."""
 
@@ -835,6 +1022,8 @@ class PythonAnalysisService:
 
         visitor = _PythonASTVisitor(tree)
         visitor.visit(tree)
+        _check_unreachable_statements(tree.body, visitor.findings)
+        _check_unawaited_coroutines(tree, visitor.findings)
 
         for name, lineno in visitor.imported_names.items():
             if name not in visitor.all_used_names and not name.startswith("_"):

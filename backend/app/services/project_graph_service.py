@@ -72,25 +72,49 @@ class ProjectGraphService:
     def __init__(self, symbol_index: Optional[SymbolIndexService] = None) -> None:
         self._indexer = symbol_index or SymbolIndexService()
 
+    def _get_or_build_index(
+        self,
+        pf: ProjectFile,
+        src: str,
+        cache: Optional[dict[int, ModuleIndex]],
+    ) -> ModuleIndex:
+        """Return a matching cached ModuleIndex for this request or build and store one."""
+        if cache is not None:
+            cached = cache.get(pf.id)
+            if (
+                cached is not None
+                and cached.source_code == src
+                and cached.language == (pf.language or "")
+                and cached.relative_path == pf.relative_path.replace("\\", "/")
+            ):
+                return cached
+        built = self._indexer.build_module_index(pf, src)
+        if cache is not None:
+            cache[pf.id] = built
+        return built
+
     def find_direct_dependency_ids(
         self,
         target_files: list[ProjectFile],
         all_active_files: list[ProjectFile],
         source_by_file_id: dict[int, str],
         tsconfig: Optional[TsConfigPaths] = None,
+        precomputed_indices: Optional[dict[int, ModuleIndex]] = None,
+        visited_ids: Optional[set[int]] = None,
     ) -> list[int]:
         """Return deduplicated file IDs of direct local imports for `target_files`."""
         active_by_path = {
             pf.relative_path.replace("\\", "/"): pf.id for pf in all_active_files
         }
         neighbor_ids: list[int] = []
-        seen: set[int] = {pf.id for pf in target_files}
+        seen: set[int] = set(visited_ids) if visited_ids is not None else {pf.id for pf in target_files}
+        seen.update(pf.id for pf in target_files)
 
         for pf in target_files:
             src = source_by_file_id.get(pf.id)
             if src is None:
                 continue
-            mod_idx = self._indexer.build_module_index(pf, src)
+            mod_idx = self._get_or_build_index(pf, src, precomputed_indices)
             for imp in mod_idx.imports:
                 if mod_idx.language == "Python":
                     check_names = (
@@ -235,10 +259,15 @@ class ProjectGraphService:
         if mod_idx.parsed_tree is None:
             return
 
-        # Build local callable & module-alias maps
+        # Build local callable, class, & module-alias maps
         callable_sigs: dict[str, FunctionSignature] = {}
         callable_sigs.update(mod_idx.functions)
         callable_sigs.update(mod_idx.classes)
+        class_defs: dict[str, tuple[ModuleIndex, str]] = {
+            cname: (mod_idx, cname) for cname in mod_idx.classes
+        }
+        for cname in mod_idx.class_methods:
+            class_defs.setdefault(cname, (mod_idx, cname))
         module_aliases: dict[str, ModuleIndex] = {}
 
         for imp in mod_idx.imports:
@@ -259,11 +288,50 @@ class ProjectGraphService:
                         active_by_path,
                     )
                     if tid is not None and tid in indices_by_id:
+                        target_mod = indices_by_id[tid]
                         sig = self._resolve_signature_in_module(
-                            indices_by_id[tid], orig_name, indices_by_id, active_by_path, None
+                            target_mod, orig_name, indices_by_id, active_by_path, None
                         )
                         if sig is not None:
                             callable_sigs[alias] = sig
+                        if orig_name in target_mod.classes or orig_name in target_mod.class_methods:
+                            class_defs[alias] = (target_mod, orig_name)
+
+        def _lookup_class_method(
+            cls_mod: ModuleIndex, cls_name: str, method_name: str, *, allow_instance: bool
+        ) -> Optional[FunctionSignature]:
+            visited_cls: set[tuple[int, str]] = set()
+            queue: list[tuple[ModuleIndex, str]] = [(cls_mod, cls_name)]
+            while queue:
+                c_mod, c_name = queue.pop(0)
+                if (c_mod.file_id, c_name) in visited_cls:
+                    continue
+                visited_cls.add((c_mod.file_id, c_name))
+                entry = c_mod.class_methods.get(c_name, {}).get(method_name)
+                if entry is not None:
+                    kind, m_sig = entry
+                    if kind in ("staticmethod", "classmethod") or allow_instance:
+                        return m_sig
+                    return None
+                for base_name in c_mod.class_bases.get(c_name, ()):
+                    if base_name in c_mod.class_methods or base_name in c_mod.classes:
+                        queue.append((c_mod, base_name))
+                    elif c_mod.file_id == mod_idx.file_id and base_name in class_defs:
+                        queue.append(class_defs[base_name])
+            return None
+
+        # Infer simple local `var = ClassName(...)` instance bindings per function/module
+        instance_types: dict[str, tuple[ModuleIndex, str]] = {}
+        for stmt in ast.walk(mod_idx.parsed_tree):
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id in class_defs
+            ):
+                instance_types[stmt.targets[0].id] = class_defs[stmt.value.func.id]
 
         # Collect decorator nodes so we don't flag `@decorator` expressions
         decorator_call_ids: set[int] = set()
@@ -288,12 +356,23 @@ class ProjectGraphService:
             elif (
                 isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in module_aliases
             ):
-                target_mod = module_aliases[node.func.value.id]
-                sig = self._resolve_signature_in_module(
-                    target_mod, node.func.attr, indices_by_id, active_by_path, None
-                )
+                recv = node.func.value.id
+                if recv in module_aliases:
+                    target_mod = module_aliases[recv]
+                    sig = self._resolve_signature_in_module(
+                        target_mod, node.func.attr, indices_by_id, active_by_path, None
+                    )
+                elif recv in class_defs:
+                    c_mod, c_name = class_defs[recv]
+                    sig = _lookup_class_method(
+                        c_mod, c_name, node.func.attr, allow_instance=False
+                    )
+                elif recv in instance_types:
+                    c_mod, c_name = instance_types[recv]
+                    sig = _lookup_class_method(
+                        c_mod, c_name, node.func.attr, allow_instance=True
+                    )
 
             if sig is None:
                 continue
@@ -472,6 +551,7 @@ class ProjectGraphService:
         target_file_ids: Optional[set[int]] = None,
         is_full_project: bool = True,
         tsconfig_text: Optional[str] = None,
+        precomputed_indices: Optional[dict[int, ModuleIndex]] = None,
     ) -> tuple[dict[int, list[DetectedFinding]], dict[int, set[int]]]:
         """
         Build ModuleIndex for available files and emit cross-file + semantic findings.
@@ -486,12 +566,12 @@ class ProjectGraphService:
         pf_by_id: dict[int, ProjectFile] = {pf.id: pf for pf in all_active_files}
         tsconfig = parse_tsconfig_json(tsconfig_text) if tsconfig_text else None
 
-        # Parse each available file once into ModuleIndex
+        # Parse each available file once into ModuleIndex (reusing request-scoped cache)
         indices_by_id: dict[int, ModuleIndex] = {}
         for pf in all_active_files:
             src = source_by_file_id.get(pf.id)
             if src is not None:
-                indices_by_id[pf.id] = self._indexer.build_module_index(pf, src)
+                indices_by_id[pf.id] = self._get_or_build_index(pf, src, precomputed_indices)
 
         edges: dict[int, set[int]] = defaultdict(set)
         edge_lines: dict[tuple[int, int], int] = {}

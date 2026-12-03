@@ -42,6 +42,9 @@ _CJS_DYN_EXPORT_RE = re.compile(r"(?:module\.exports\s*=\s*[A-Za-z_$][\w$]*\b|ex
 _JS_TOP_FN_RE = re.compile(
     r"(?:^|\n)[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)"
 )
+_JS_TOP_ARROW_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*(?::[^=\n]+)?=>"
+)
 _JS_ESM_IMPORT_RE = re.compile(
     r"""(?:^|\n)[ \t]*import\s+(?P<type_kw>type\s+)?(?P<clause>[\s\S]*?)\s+from\s+['"](?P<spec>[^'"]+)['"]"""
 )
@@ -98,6 +101,8 @@ class ModuleIndex:
     all_exports: set[str] = field(default_factory=set)
     functions: dict[str, FunctionSignature] = field(default_factory=dict)
     classes: dict[str, FunctionSignature] = field(default_factory=dict)
+    class_methods: dict[str, dict[str, tuple[str, FunctionSignature]]] = field(default_factory=dict)
+    class_bases: dict[str, tuple[str, ...]] = field(default_factory=dict)
     imports: list[ImportRef] = field(default_factory=list)
     referenced_names: set[str] = field(default_factory=set)
 
@@ -298,6 +303,36 @@ class SymbolIndexService:
                 elif isinstance(stmt, ast.ClassDef):
                     if not in_conditional:
                         idx.exports.add(stmt.name)
+                        idx.class_bases[stmt.name] = tuple(
+                            b.id for b in stmt.bases if isinstance(b, ast.Name)
+                        )
+                        methods_map: dict[str, tuple[str, FunctionSignature]] = {}
+                        for _m in stmt.body:
+                            if not isinstance(_m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                continue
+                            _decs = _m.decorator_list
+                            if not _decs:
+                                _kind = "instance"
+                            elif (
+                                len(_decs) == 1
+                                and isinstance(_decs[0], ast.Name)
+                                and _decs[0].id in ("staticmethod", "classmethod")
+                            ):
+                                _kind = _decs[0].id
+                            else:
+                                continue
+                            _sig = _build_python_signature(
+                                _m.name,
+                                _m.args,
+                                _m.lineno,
+                                drop_first=(_kind != "staticmethod"),
+                            )
+                            if _m.name == "__init__" and _kind == "instance":
+                                idx.classes[stmt.name] = _sig
+                            else:
+                                methods_map[_m.name] = (_kind, _sig)
+                        if methods_map:
+                            idx.class_methods[stmt.name] = methods_map
                         for item in stmt.body:
                             if (
                                 isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -397,28 +432,28 @@ class SymbolIndexService:
             idx.parse_failed = True
             return idx
 
-        # Extract top-level functions (for conservative fixed-arity checking)
-        for m in _JS_TOP_FN_RE.finditer(masked_code):
-            fn_name = m.group(1)
-            raw_start = m.start()
-            # Pull original parameter list using exact offsets from source_code
-            param_slice = source_code[m.start(2) : m.end(2)]
-            fixed_params = _parse_js_fixed_params(param_slice)
-            lineno = masked_code[:raw_start].count("\n") + 1
-            if fixed_params is not None:
-                idx.functions[fn_name] = FunctionSignature(
-                    name=fn_name,
-                    min_positional=len(fixed_params),
-                    max_positional=len(fixed_params),
-                    positional_names=fixed_params,
-                    posonly_count=0,
-                    kwonly_names=(),
-                    required_kwonly=(),
-                    has_varargs=False,
-                    has_kwargs=False,
-                    line_start=lineno,
-                    is_fixed_arity=True,
-                )
+        # Extract top-level functions & arrow functions (for conservative fixed-arity checking)
+        for pattern in (_JS_TOP_FN_RE, _JS_TOP_ARROW_RE):
+            for m in pattern.finditer(masked_code):
+                fn_name = m.group(1)
+                raw_start = m.start()
+                param_slice = source_code[m.start(2) : m.end(2)]
+                fixed_params = _parse_js_fixed_params(param_slice)
+                lineno = masked_code[:raw_start].count("\n") + 1
+                if fixed_params is not None and fn_name not in idx.functions:
+                    idx.functions[fn_name] = FunctionSignature(
+                        name=fn_name,
+                        min_positional=len(fixed_params),
+                        max_positional=len(fixed_params),
+                        positional_names=fixed_params,
+                        posonly_count=0,
+                        kwonly_names=(),
+                        required_kwonly=(),
+                        has_varargs=False,
+                        has_kwargs=False,
+                        line_start=lineno,
+                        is_fixed_arity=True,
+                    )
 
         # Named exports vs default-exported function declarations
         for m in _JS_EXPORT_FN_RE.finditer(masked_code):

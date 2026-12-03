@@ -1,6 +1,7 @@
 """Orchestrates static + Gemini-assisted code analysis and persists findings."""
 
 from datetime import datetime, timezone
+import re
 from typing import Optional
 
 from sqlalchemy import select
@@ -19,7 +20,7 @@ from app.services.gemini_analysis_service import GeminiAnalysisService
 from app.services.path_security import PathSecurityService
 from app.services.project_graph_service import ProjectGraphService
 from app.services.static_analysis_service import StaticAnalysisService
-from app.services.symbol_index_service import parse_tsconfig_json
+from app.services.symbol_index_service import ModuleIndex, parse_tsconfig_json
 
 logger = get_logger(__name__)
 
@@ -42,27 +43,56 @@ class CodeAnalysisService:
         self._graph = project_graph_service or ProjectGraphService()
 
     @staticmethod
+    def _normalize_finding_text(text: Optional[str]) -> str:
+        if not text:
+            return ""
+        return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+    @classmethod
+    def _titles_semantically_match(cls, left: str, right: str) -> bool:
+        if not left or not right:
+            return False
+        if left == right or left in right or right in left:
+            return True
+        stop = {"a", "an", "the", "in", "of", "on", "to", "for", "is", "are", "with", "and", "or"}
+        left_tokens = {tok for tok in left.split() if tok not in stop}
+        right_tokens = {tok for tok in right.split() if tok not in stop}
+        if not left_tokens or not right_tokens:
+            return False
+        shared = left_tokens & right_tokens
+        if len(shared) < 2:
+            return False
+        union = left_tokens | right_tokens
+        return (len(shared) / len(union)) >= 0.5
+
+    @classmethod
     def _is_duplicate_finding(
-        existing: list[DetectedFinding], candidate: DetectedFinding
+        cls, existing: list[DetectedFinding], candidate: DetectedFinding
     ) -> bool:
-        cand_title = candidate.title.lower().strip()
+        cand_title = cls._normalize_finding_text(candidate.title)
         for item in existing:
-            if item.line_start == candidate.line_start:
-                if item.title.lower().strip() == cand_title:
+            if item.line_start != candidate.line_start:
+                continue
+
+            item_title = cls._normalize_finding_text(item.title)
+            if item_title == cand_title and cand_title:
+                return True
+
+            # Same rule_id at the same line: duplicate only if normalized title also matches
+            if item.rule_id and candidate.rule_id and item.rule_id == candidate.rule_id:
+                if item_title == cand_title:
                     return True
-                if (
-                    item.rule_id
-                    and candidate.rule_id
-                    and item.rule_id == candidate.rule_id
-                    and item.detection_source == candidate.detection_source
-                ):
-                    return True
-                if (
-                    item.detection_source != candidate.detection_source
-                    and item.category == candidate.category
-                    and item.line_start is not None
-                ):
-                    return True
+                continue
+
+            # Cross-source (e.g. Static Analysis vs Gemini AI) on the same line:
+            # suppress only if both category and title semantics match (never solely on category)
+            if (
+                item.detection_source != candidate.detection_source
+                and item.line_start is not None
+                and item.category == candidate.category
+                and cls._titles_semantically_match(item_title, cand_title)
+            ):
+                return True
         return False
 
     @classmethod
@@ -178,47 +208,65 @@ class CodeAnalysisService:
             except (AppException, UnicodeDecodeError):
                 tsconfig_text = None
 
-            # Phase 6.4: In selected-file mode, safely load direct dependency neighbors for symbol context only
+            # Phase 7.1.1: Request-scoped ModuleIndex cache (never shared across requests/projects)
+            request_indices: dict[int, ModuleIndex] = {}
+
+            # Phase 7.1.2: In selected-file mode, safely load dependency neighbors up to depth 2 for symbol context only
+            max_dependency_depth = 2
             if requested_ids is not None:
                 tsconfig_obj = parse_tsconfig_json(tsconfig_text) if tsconfig_text else None
-                neighbor_ids = self._graph.find_direct_dependency_ids(
-                    target_files,
-                    all_active_files,
-                    source_by_file_id,
-                    tsconfig=tsconfig_obj,
-                )
                 pf_by_id = {pf.id: pf for pf in all_active_files}
-                for nid in neighbor_ids:
-                    neighbor = pf_by_id.get(nid)
-                    if neighbor is None or nid in source_by_file_id:
-                        continue
-                    if total_bytes + neighbor.size_bytes > self._settings.max_analysis_total_bytes:
-                        operational_errors.append(
-                            f"Dependency '{neighbor.relative_path}' skipped: analysis byte limit ({self._settings.max_analysis_total_bytes} bytes) reached."
-                        )
+                visited_ids: set[int] = {pf.id for pf in target_files}
+                frontier: list[ProjectFile] = list(target_files)
+                stop_loading = False
+
+                for _depth in range(1, max_dependency_depth + 1):
+                    if not frontier or stop_loading:
                         break
-                    try:
-                        n_bytes = self._path_security.safe_open_read_bytes(
-                            project_root, neighbor.relative_path, self._settings.max_file_size_bytes
-                        )
-                        if b"\x00" in n_bytes:
+                    neighbor_ids = self._graph.find_direct_dependency_ids(
+                        frontier,
+                        all_active_files,
+                        source_by_file_id,
+                        tsconfig=tsconfig_obj,
+                        precomputed_indices=request_indices,
+                        visited_ids=visited_ids,
+                    )
+                    next_frontier: list[ProjectFile] = []
+                    for nid in neighbor_ids:
+                        visited_ids.add(nid)
+                        neighbor = pf_by_id.get(nid)
+                        if neighbor is None or nid in source_by_file_id:
+                            continue
+                        if total_bytes + neighbor.size_bytes > self._settings.max_analysis_total_bytes:
                             operational_errors.append(
-                                f"Dependency '{neighbor.relative_path}' unreadable: Binary content skipped."
+                                f"Dependency '{neighbor.relative_path}' skipped: analysis byte limit ({self._settings.max_analysis_total_bytes} bytes) reached."
+                            )
+                            stop_loading = True
+                            break
+                        try:
+                            n_bytes = self._path_security.safe_open_read_bytes(
+                                project_root, neighbor.relative_path, self._settings.max_file_size_bytes
+                            )
+                            if b"\x00" in n_bytes:
+                                operational_errors.append(
+                                    f"Dependency '{neighbor.relative_path}' unreadable: Binary content skipped."
+                                )
+                                continue
+                            n_src = n_bytes.decode("utf-8")
+                        except (AppException, UnicodeDecodeError) as exc:
+                            msg = (
+                                exc.message
+                                if isinstance(exc, AppException)
+                                else "Invalid UTF-8 encoding."
+                            )
+                            operational_errors.append(
+                                f"Dependency '{neighbor.relative_path}' unreadable: {msg}"
                             )
                             continue
-                        n_src = n_bytes.decode("utf-8")
-                    except (AppException, UnicodeDecodeError) as exc:
-                        msg = (
-                            exc.message
-                            if isinstance(exc, AppException)
-                            else "Invalid UTF-8 encoding."
-                        )
-                        operational_errors.append(
-                            f"Dependency '{neighbor.relative_path}' unreadable: {msg}"
-                        )
-                        continue
-                    total_bytes += len(n_bytes)
-                    source_by_file_id[nid] = n_src
+                        total_bytes += len(n_bytes)
+                        source_by_file_id[nid] = n_src
+                        next_frontier.append(neighbor)
+                    frontier = next_frontier
 
             graph_findings, _ = self._graph.analyze_dependencies(
                 all_active_files,
@@ -226,6 +274,7 @@ class CodeAnalysisService:
                 target_file_ids={pf.id for pf in target_files} if requested_ids is not None else None,
                 is_full_project=(requested_ids is None),
                 tsconfig_text=tsconfig_text,
+                precomputed_indices=request_indices,
             )
             target_id_set = {pf.id for pf in target_files}
             for fid, g_items in graph_findings.items():

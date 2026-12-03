@@ -632,6 +632,78 @@ def run_js_family_checks(
                 )
             )
 
+    # Phase 7.4: Module-level duplicate const/let (011), const reassignment (010), top-level return (012)
+    top_decls: dict[str, int] = {}
+    const_names: set[str] = set()
+    non_const_names: set[str] = set()
+    depth = 0
+    for idx, line_text in enumerate(lines, start=1):
+        if depth == 0:
+            m_decl = re.match(r"^[ \t]*(?:export\s+)?(const|let)\s+([A-Za-z_$][\w$]*)\b", line_text)
+            if m_decl:
+                kw, ident = m_decl.group(1), m_decl.group(2)
+                if ident in top_decls:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id=f"{prefix}011",
+                            title=f"Duplicate block-scoped declaration '{ident}'",
+                            description=f"Identifier '{ident}' was already declared at line {top_decls[ident]} in the same module scope.",
+                            severity="high",
+                            category="scoping",
+                            line_start=idx,
+                            line_end=idx,
+                            column_number=1,
+                            confidence=0.9,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Rename or remove the duplicate '{ident}' declaration.",
+                        )
+                    )
+                else:
+                    top_decls[ident] = idx
+                    if kw == "const":
+                        const_names.add(ident)
+            if re.match(r"^[ \t]*return\b", line_text):
+                findings.append(
+                    DetectedFinding(
+                        rule_id=f"{prefix}012",
+                        title="'return' statement outside function",
+                        description="A top-level 'return' statement is invalid outside a function body.",
+                        severity="high",
+                        category="syntax",
+                        line_start=idx,
+                        line_end=idx,
+                        column_number=1,
+                        confidence=0.95,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Move the return statement inside a function or remove it.",
+                    )
+                )
+        for m_nc in re.finditer(r"\b(?:let|var)\s+([A-Za-z_$][\w$]*)\b", line_text):
+            non_const_names.add(m_nc.group(1))
+        depth = max(0, depth + line_text.count("{") - line_text.count("}"))
+
+    safe_consts = const_names - non_const_names
+    if safe_consts:
+        for idx, line_text in enumerate(lines, start=1):
+            m_assign = re.match(r"^[ \t]*([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=)(?![=>])", line_text)
+            if m_assign and m_assign.group(1) in safe_consts:
+                ident = m_assign.group(1)
+                findings.append(
+                    DetectedFinding(
+                        rule_id=f"{prefix}010",
+                        title=f"Assignment to constant variable '{ident}'",
+                        description=f"'{ident}' was declared with 'const' and cannot be reassigned.",
+                        severity="high",
+                        category="scoping",
+                        line_start=idx,
+                        line_end=idx,
+                        column_number=1,
+                        confidence=0.9,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Declare '{ident}' with 'let' if it needs to be reassigned.",
+                    )
+                )
+
     return findings
 
 
