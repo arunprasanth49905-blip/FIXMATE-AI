@@ -662,32 +662,35 @@ def run_js_family_checks(
     # Phase 8.3 & 8.12: Block-scope-aware duplicate const/let (011), const reassignment (010), top-level return (012)
     # Process statements split on masked `{`, `}`, `;` so same-line declarations after `{` or `;` are tracked safely.
     scopes: list[dict[str, tuple[str, int]]] = [{}]
+    _CONTROL_FLOW_KW = frozenset({"if", "while", "for", "switch", "catch", "with"})
+
+    def _declare_binding(scope: dict[str, tuple[str, int]], kw: str, ident: str, lineno: int) -> None:
+        if kw in ("const", "let") and ident in scope and scope[ident][0] in ("const", "let"):
+            findings.append(
+                DetectedFinding(
+                    rule_id=f"{prefix}011",
+                    title=f"Duplicate block-scoped declaration '{ident}'",
+                    description=f"Identifier '{ident}' was already declared at line {scope[ident][1]} in the same scope.",
+                    severity="high",
+                    category="scoping",
+                    line_start=lineno,
+                    line_end=lineno,
+                    column_number=1,
+                    confidence=0.9,
+                    detection_source="Static Analysis",
+                    suggested_resolution=f"Rename or remove the duplicate '{ident}' declaration.",
+                )
+            )
+        elif kw == "var":
+            scope[ident] = ("var", lineno)
+        else:
+            scope.setdefault(ident, (kw, lineno))
 
     def _check_stmt_segment(seg: str, lineno: int) -> None:
         cur_scope = scopes[-1]
         m_decl = re.match(r"^[ \t]*(?:export\s+)?(const|let|var)\s+([A-Za-z_$][\w$]*)\b", seg)
         if m_decl:
-            kw, ident = m_decl.group(1), m_decl.group(2)
-            if kw in ("const", "let") and ident in cur_scope and cur_scope[ident][0] in ("const", "let"):
-                findings.append(
-                    DetectedFinding(
-                        rule_id=f"{prefix}011",
-                        title=f"Duplicate block-scoped declaration '{ident}'",
-                        description=f"Identifier '{ident}' was already declared at line {cur_scope[ident][1]} in the same scope.",
-                        severity="high",
-                        category="scoping",
-                        line_start=lineno,
-                        line_end=lineno,
-                        column_number=1,
-                        confidence=0.9,
-                        detection_source="Static Analysis",
-                        suggested_resolution=f"Rename or remove the duplicate '{ident}' declaration.",
-                    )
-                )
-            elif kw == "var":
-                cur_scope[ident] = ("var", lineno)
-            else:
-                cur_scope.setdefault(ident, (kw, lineno))
+            _declare_binding(cur_scope, m_decl.group(1), m_decl.group(2), lineno)
 
         if len(scopes) == 1 and re.match(r"^[ \t]*return\b", seg):
             findings.append(
@@ -743,10 +746,7 @@ def run_js_family_checks(
                     continue
                 ident = clean.split(":")[-1].strip().lstrip(".")
                 if re.fullmatch(r"[A-Za-z_$][\w$]*", ident):
-                    if kw == "var":
-                        scopes[-1][ident] = ("var", idx)
-                    else:
-                        scopes[-1].setdefault(ident, (kw, idx))
+                    _declare_binding(scopes[-1], kw, ident, idx)
             continue
 
         m_arr_dest = re.match(r"^[ \t]*(?:export\s+)?(const|let|var)\s*\[([^\]]*)\]\s*=", line_text)
@@ -755,18 +755,17 @@ def run_js_family_checks(
             for part in m_arr_dest.group(2).split(","):
                 ident = part.strip().split("=")[0].strip().lstrip(".")
                 if re.fullmatch(r"[A-Za-z_$][\w$]*", ident):
-                    if kw == "var":
-                        scopes[-1][ident] = ("var", idx)
-                    else:
-                        scopes[-1].setdefault(ident, (kw, idx))
+                    _declare_binding(scopes[-1], kw, ident, idx)
             continue
 
         for token in re.split(r"([{};])", line_text):
             if token == "{":
                 new_scope: dict[str, tuple[str, int]] = {}
-                m_fn_params = re.search(r"(?:function\b[^\(]*|\b[A-Za-z_$][\w$]*|\))\s*\(([^)]*)\)", line_text)
-                if m_fn_params:
-                    for p in m_fn_params.group(1).split(","):
+                m_fn_params = re.search(
+                    r"(?:(function\b[^\(]*)|(\b[A-Za-z_$][\w$]*)|\))\s*\(([^)]*)\)", line_text
+                )
+                if m_fn_params and (m_fn_params.group(2) not in _CONTROL_FLOW_KW):
+                    for p in m_fn_params.group(3).split(","):
                         p_name = p.strip().split(":")[0].split("=")[0].strip().lstrip(".")
                         if re.fullmatch(r"[A-Za-z_$][\w$]*", p_name):
                             new_scope[p_name] = ("param", idx)

@@ -1018,6 +1018,11 @@ def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding
             )
         )
 
+    def _unwrap_cond_call(expr: ast.expr) -> Optional[ast.Call]:
+        while isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            expr = expr.operand
+        return expr if isinstance(expr, ast.Call) else None
+
     def _scan_stmts(stmts: list[ast.stmt], *, current_class: Optional[str] = None) -> None:
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1030,17 +1035,19 @@ def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding
                 if target_name:
                     _emit_unawaited(call, target_name, "is called as a standalone statement without 'await'")
             elif isinstance(stmt, ast.If):
-                if isinstance(stmt.test, ast.Call):
-                    target_name = _coro_target_name(stmt.test, current_class)
+                cond_call = _unwrap_cond_call(stmt.test)
+                if cond_call is not None:
+                    target_name = _coro_target_name(cond_call, current_class)
                     if target_name:
-                        _emit_unawaited(stmt.test, target_name, "is tested directly in an 'if' condition without 'await'")
+                        _emit_unawaited(cond_call, target_name, "is tested directly in an 'if' condition without 'await'")
                 _scan_stmts(stmt.body, current_class=current_class)
                 _scan_stmts(stmt.orelse, current_class=current_class)
             elif isinstance(stmt, ast.While):
-                if isinstance(stmt.test, ast.Call):
-                    target_name = _coro_target_name(stmt.test, current_class)
+                cond_call = _unwrap_cond_call(stmt.test)
+                if cond_call is not None:
+                    target_name = _coro_target_name(cond_call, current_class)
                     if target_name:
-                        _emit_unawaited(stmt.test, target_name, "is tested directly in a 'while' condition without 'await'")
+                        _emit_unawaited(cond_call, target_name, "is tested directly in a 'while' condition without 'await'")
                 _scan_stmts(stmt.body, current_class=current_class)
                 _scan_stmts(stmt.orelse, current_class=current_class)
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
