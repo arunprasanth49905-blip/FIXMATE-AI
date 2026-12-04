@@ -8,6 +8,7 @@ from typing import Optional
 
 from app.models.project_file import ProjectFile
 from app.services.analysis_types import DetectedFinding
+from app.services.framework_analysis_service import analyze_python_frameworks
 from app.services.javascript_analysis_service import compute_ts_type_block_lines
 from app.services.symbol_index_service import (
     FunctionSignature,
@@ -706,6 +707,28 @@ class ProjectGraphService:
 
                     target_idx = indices_by_id.get(tid)
                     if target_idx is not None:
+                        if (
+                            emit_for_this_file
+                            and mod_idx.parsed_tree is not None
+                            and target_idx.parsed_tree is not None
+                        ):
+                            ext_async_deps: set[str] = set()
+                            for orig_name, local_alias in imp.imported_names:
+                                for t_stmt in target_idx.parsed_tree.body:
+                                    if (
+                                        isinstance(t_stmt, ast.AsyncFunctionDef)
+                                        and t_stmt.name == orig_name
+                                        and t_stmt.returns is not None
+                                        and "AsyncSession" in ast.dump(t_stmt.returns)
+                                    ):
+                                        ext_async_deps.add(local_alias)
+                            if ext_async_deps:
+                                for fw_item in analyze_python_frameworks(
+                                    mod_idx.parsed_tree,
+                                    external_async_session_deps=ext_async_deps,
+                                ):
+                                    if fw_item.rule_id == "SQLA001":
+                                        findings_by_file[pf.id].append(fw_item)
                         for orig_name, _ in imp.imported_names:
                             referenced_exports[tid].add(orig_name)
                             if not emit_for_this_file or imp.is_conditional:
@@ -764,6 +787,28 @@ class ProjectGraphService:
 
                     target_idx = indices_by_id.get(tid)
                     if target_idx is not None:
+                        if (
+                            emit_for_this_file
+                            and mod_idx.parsed_tree is not None
+                            and target_idx.parsed_tree is not None
+                        ):
+                            ext_async_deps: set[str] = set()
+                            for orig_name, local_alias in imp.imported_names:
+                                for t_stmt in target_idx.parsed_tree.body:
+                                    if (
+                                        isinstance(t_stmt, ast.AsyncFunctionDef)
+                                        and t_stmt.name == orig_name
+                                        and t_stmt.returns is not None
+                                        and "AsyncSession" in ast.dump(t_stmt.returns)
+                                    ):
+                                        ext_async_deps.add(local_alias)
+                            if ext_async_deps:
+                                for fw_item in analyze_python_frameworks(
+                                    mod_idx.parsed_tree,
+                                    external_async_session_deps=ext_async_deps,
+                                ):
+                                    if fw_item.rule_id == "SQLA001":
+                                        findings_by_file[pf.id].append(fw_item)
                         for orig_name, _ in imp.imported_names:
                             if orig_name == "*":
                                 wildcard_or_ns_consumers.add(tid)

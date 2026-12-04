@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from app.services.analysis_types import DetectedFinding
+from app.services.framework_analysis_service import analyze_python_frameworks
 
 _PYTHON_BUILTINS: frozenset[str] = frozenset(dir(builtins)) | {
     "__name__",
@@ -1119,6 +1120,7 @@ class PythonAnalysisService:
         visitor.visit(tree)
         _check_unreachable_statements(tree.body, visitor.findings)
         _check_unawaited_coroutines(tree, visitor.findings)
+        visitor.findings.extend(analyze_python_frameworks(tree))
 
         for name, lineno in visitor.imported_names.items():
             if name not in visitor.all_used_names and not name.startswith("_"):

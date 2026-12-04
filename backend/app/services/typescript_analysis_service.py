@@ -3,6 +3,7 @@
 import re
 
 from app.services.analysis_types import DetectedFinding
+from app.services.framework_analysis_service import analyze_react_frameworks
 from app.services.javascript_analysis_service import (
     compute_ts_type_block_lines,
     run_js_family_checks,
@@ -167,4 +168,5 @@ class TypeScriptAnalysisService:
                     )
                 )
 
+        findings.extend(analyze_react_frameworks(masked_code))
         return findings, False

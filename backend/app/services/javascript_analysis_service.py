@@ -4,6 +4,7 @@ import re
 from typing import Optional
 
 from app.services.analysis_types import DetectedFinding
+from app.services.framework_analysis_service import analyze_react_frameworks
 
 _IMPORT_RE = re.compile(
     r"^\s*import\s+(?:(?P<type_kw>type\s+))?(?:(?P<default>[A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{(?P<named>[^}]+)\})?\s*from\s+['\"][^'\"]+['\"]"
@@ -810,4 +811,6 @@ class JavaScriptAnalysisService:
         masked_code, _, syntax_err = scan_js_tokens(source_code, "JavaScript", "JS001")
         if syntax_err is not None:
             return [syntax_err], True
-        return run_js_family_checks(masked_code, "JavaScript", "JS"), False
+        findings = run_js_family_checks(masked_code, "JavaScript", "JS")
+        findings.extend(analyze_react_frameworks(masked_code))
+        return findings, False
