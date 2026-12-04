@@ -524,8 +524,13 @@ def run_js_family_checks(
             )
 
         for eq_match in _LOOSE_EQ_RE.finditer(line_text):
+            before = line_text[: eq_match.start()].rstrip()
             after = line_text[eq_match.end() :].lstrip()
-            if after.startswith("null") or after.startswith("undefined"):
+            if (
+                after.startswith("null")
+                or after.startswith("undefined")
+                or re.search(r"\b(?:null|undefined)$", before)
+            ):
                 continue
             findings.append(
                 DetectedFinding(
@@ -595,8 +600,10 @@ def run_js_family_checks(
             )
         )
 
+    unreachable_lines: set[int] = set()
     for match in _UNREACHABLE_AFTER_RETURN_RE.finditer(masked_code):
         lineno = masked_code[: match.end()].count("\n") + 1
+        unreachable_lines.add(lineno)
         findings.append(
             DetectedFinding(
                 rule_id=f"{prefix}009",
@@ -612,6 +619,26 @@ def run_js_family_checks(
                 suggested_resolution="Remove the unreachable statement or adjust control flow.",
             )
         )
+
+    for idx, line_text in enumerate(lines, start=1):
+        if idx in unreachable_lines:
+            continue
+        if re.search(r"\b(?:return|throw)\b[^;\n]*;[ \t]*(?![ \t]*(?:\}|$))\S", line_text):
+            findings.append(
+                DetectedFinding(
+                    rule_id=f"{prefix}009",
+                    title="Unreachable code after return/throw",
+                    description="Statement following return or throw on the same line will not execute.",
+                    severity="low",
+                    category="dead-code",
+                    line_start=idx,
+                    line_end=idx,
+                    column_number=1,
+                    confidence=0.85,
+                    detection_source="Static Analysis",
+                    suggested_resolution="Remove the unreachable statement or adjust control flow.",
+                )
+            )
 
     for sym, imp_line in imported_symbols:
         occurrences = len(re.findall(rf"\b{re.escape(sym)}\b", masked_code))
@@ -679,9 +706,12 @@ def run_js_family_checks(
                 )
             )
 
-        m_assign = re.match(r"^[ \t]*([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=)(?![=>])", seg)
+        m_assign = re.match(
+            r"^[ \t]*(?:([A-Za-z_$][\w$]*)\s*(?:[+\-*/%]?=)(?![=>])|([A-Za-z_$][\w$]*)\s*(?:\+\+|--)|(?:\+\+|--)\s*([A-Za-z_$][\w$]*))",
+            seg,
+        )
         if m_assign:
-            ident = m_assign.group(1)
+            ident = m_assign.group(1) or m_assign.group(2) or m_assign.group(3)
             for sc in reversed(scopes):
                 if ident in sc:
                     if sc[ident][0] == "const":
@@ -703,6 +733,34 @@ def run_js_family_checks(
                     break
 
     for idx, line_text in enumerate(lines, start=1):
+        # Handle destructuring declarations (`const { a, b: c } = ...` or `const [x, y] = ...`) without splitting `{` as a block
+        m_obj_dest = re.match(r"^[ \t]*(?:export\s+)?(const|let|var)\s*\{([^}]*)\}\s*=", line_text)
+        if m_obj_dest:
+            kw = m_obj_dest.group(1)
+            for part in m_obj_dest.group(2).split(","):
+                clean = part.strip().split("=")[0].strip()
+                if not clean:
+                    continue
+                ident = clean.split(":")[-1].strip().lstrip(".")
+                if re.fullmatch(r"[A-Za-z_$][\w$]*", ident):
+                    if kw == "var":
+                        scopes[-1][ident] = ("var", idx)
+                    else:
+                        scopes[-1].setdefault(ident, (kw, idx))
+            continue
+
+        m_arr_dest = re.match(r"^[ \t]*(?:export\s+)?(const|let|var)\s*\[([^\]]*)\]\s*=", line_text)
+        if m_arr_dest:
+            kw = m_arr_dest.group(1)
+            for part in m_arr_dest.group(2).split(","):
+                ident = part.strip().split("=")[0].strip().lstrip(".")
+                if re.fullmatch(r"[A-Za-z_$][\w$]*", ident):
+                    if kw == "var":
+                        scopes[-1][ident] = ("var", idx)
+                    else:
+                        scopes[-1].setdefault(ident, (kw, idx))
+            continue
+
         for token in re.split(r"([{};])", line_text):
             if token == "{":
                 new_scope: dict[str, tuple[str, int]] = {}

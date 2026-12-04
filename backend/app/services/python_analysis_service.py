@@ -752,12 +752,17 @@ class _PythonASTVisitor(ast.NodeVisitor):
                 )
 
     def visit_Compare(self, node: ast.Compare) -> None:
+        left = node.left
+        prev_comparator_was_none = False
         for op, comparator in zip(node.ops, node.comparators):
-            if (
-                isinstance(op, (ast.Eq, ast.NotEq))
-                and isinstance(comparator, ast.Constant)
-                and comparator.value is None
-            ):
+            is_eq_op = isinstance(op, (ast.Eq, ast.NotEq))
+            comp_is_none = isinstance(comparator, ast.Constant) and comparator.value is None
+            left_is_none = (
+                isinstance(left, ast.Constant)
+                and left.value is None
+                and not prev_comparator_was_none
+            )
+            if is_eq_op and (comp_is_none or left_is_none):
                 self._add(
                     rule_id="PY005",
                     title="Equality comparison to None instead of identity check",
@@ -784,6 +789,8 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     confidence=0.95,
                     suggested_resolution="Use '==' or '!=' for value comparison with literals.",
                 )
+            left = comparator
+            prev_comparator_was_none = is_eq_op and comp_is_none
         self.generic_visit(node)
 
     def _mark_with_items(self, items: list[ast.withitem]) -> None:
@@ -981,6 +988,36 @@ def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding
     if not async_funcs and not class_async_methods:
         return
 
+    def _coro_target_name(call: ast.Call, current_class: Optional[str]) -> Optional[str]:
+        if isinstance(call.func, ast.Name) and call.func.id in async_funcs:
+            return call.func.id
+        if (
+            current_class
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "self"
+            and call.func.attr in class_async_methods.get(current_class, ())
+        ):
+            return call.func.attr
+        return None
+
+    def _emit_unawaited(call: ast.Call, target_name: str, context_note: str) -> None:
+        findings.append(
+            DetectedFinding(
+                rule_id="PY015",
+                title=f"Coroutine '{target_name}()' called without await",
+                description=f"Async function '{target_name}()' {context_note}, so the coroutine never executes.",
+                severity="high",
+                category="async-bug",
+                line_start=call.lineno,
+                line_end=getattr(call, "end_lineno", call.lineno),
+                column_number=call.col_offset + 1,
+                confidence=0.9,
+                detection_source="Static Analysis",
+                suggested_resolution=f"Await the call ('await {target_name}(...)') or schedule it explicitly as a task.",
+            )
+        )
+
     def _scan_stmts(stmts: list[ast.stmt], *, current_class: Optional[str] = None) -> None:
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -989,37 +1026,24 @@ def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding
                 _scan_stmts(stmt.body, current_class=stmt.name)
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 call = stmt.value
-                target_name: Optional[str] = None
-                if isinstance(call.func, ast.Name) and call.func.id in async_funcs:
-                    target_name = call.func.id
-                elif (
-                    current_class
-                    and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name)
-                    and call.func.value.id == "self"
-                    and call.func.attr in class_async_methods.get(current_class, ())
-                ):
-                    target_name = call.func.attr
+                target_name = _coro_target_name(call, current_class)
                 if target_name:
-                    findings.append(
-                        DetectedFinding(
-                            rule_id="PY015",
-                            title=f"Coroutine '{target_name}()' called without await",
-                            description=f"Async function '{target_name}()' is called as a standalone statement without 'await', so the coroutine never executes.",
-                            severity="high",
-                            category="async-bug",
-                            line_start=call.lineno,
-                            line_end=getattr(call, "end_lineno", call.lineno),
-                            column_number=call.col_offset + 1,
-                            confidence=0.9,
-                            detection_source="Static Analysis",
-                            suggested_resolution=f"Await the call ('await {target_name}(...)') or schedule it explicitly as a task.",
-                        )
-                    )
+                    _emit_unawaited(call, target_name, "is called as a standalone statement without 'await'")
             elif isinstance(stmt, ast.If):
+                if isinstance(stmt.test, ast.Call):
+                    target_name = _coro_target_name(stmt.test, current_class)
+                    if target_name:
+                        _emit_unawaited(stmt.test, target_name, "is tested directly in an 'if' condition without 'await'")
                 _scan_stmts(stmt.body, current_class=current_class)
                 _scan_stmts(stmt.orelse, current_class=current_class)
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            elif isinstance(stmt, ast.While):
+                if isinstance(stmt.test, ast.Call):
+                    target_name = _coro_target_name(stmt.test, current_class)
+                    if target_name:
+                        _emit_unawaited(stmt.test, target_name, "is tested directly in a 'while' condition without 'await'")
+                _scan_stmts(stmt.body, current_class=current_class)
+                _scan_stmts(stmt.orelse, current_class=current_class)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                 _scan_stmts(stmt.body, current_class=current_class)
                 _scan_stmts(stmt.orelse, current_class=current_class)
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
