@@ -8,6 +8,7 @@ from typing import Optional
 
 from app.models.project_file import ProjectFile
 from app.services.analysis_types import DetectedFinding
+from app.services.javascript_analysis_service import compute_ts_type_block_lines
 from app.services.symbol_index_service import (
     FunctionSignature,
     ImportRef,
@@ -510,8 +511,10 @@ class ProjectGraphService:
             for orig_name, alias in imp.imported_names:
                 lookup = orig_name
                 if orig_name == "default":
-                    # Only map default if target has a single fixed-arity default function matching
-                    continue
+                    if target_idx.default_export_name:
+                        lookup = target_idx.default_export_name
+                    else:
+                        continue
                 sig = self._resolve_signature_in_module(
                     target_idx, lookup, indices_by_id, active_by_path, tsconfig
                 )
@@ -522,6 +525,7 @@ class ProjectGraphService:
             return
 
         masked = mod_idx.masked_code
+        ts_type_lines = compute_ts_type_block_lines(masked)
         # Match bare identifier calls `fn(` not preceded by `.` or `function `
         call_re = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(")
         for m in call_re.finditer(masked):
@@ -534,6 +538,8 @@ class ProjectGraphService:
             if re.search(r"\bfunction\s+$", prefix_slice):
                 continue
             lineno = masked[: m.start()].count("\n") + 1
+            if lineno in ts_type_lines:
+                continue
             if lineno == sig.line_start and fn_name in mod_idx.functions:
                 continue
             open_paren_idx = m.end() - 1

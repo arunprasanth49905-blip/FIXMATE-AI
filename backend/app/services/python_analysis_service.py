@@ -539,8 +539,8 @@ class _PythonASTVisitor(ast.NodeVisitor):
                         cur = then_set & else_set
                 elif isinstance(stmt, ast.While):
                     _expr_reads(stmt.test, cur)
-                    _walk_block(stmt.body, cur)
-                    _walk_block(stmt.orelse, cur)
+                    _walk_block(stmt.body, cur, cur_guarded)
+                    _walk_block(stmt.orelse, cur, cur_guarded)
                 elif isinstance(stmt, ast.Try):
                     body_set, body_term = _walk_block(stmt.body, cur, cur_guarded)
                     surviving: list[set[str]] = []
@@ -732,6 +732,26 @@ class _PythonASTVisitor(ast.NodeVisitor):
                     )
                 else:
                     seen_keys.add(typed_key)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+            and node.targets[0].id == node.value.id
+        ):
+            name = node.targets[0].id
+            self._add(
+                rule_id="PY016",
+                title=f"Redundant self-assignment '{name} = {name}'",
+                description=f"Assigning '{name}' to itself has no effect and often indicates a typo or missing attribute/parameter.",
+                severity="low",
+                category="logic-bug",
+                node=node,
+                confidence=0.95,
+                suggested_resolution=f"Assign the intended source expression to '{name}' or remove the redundant statement.",
+            )
         self.generic_visit(node)
 
     def _check_function_defaults(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -1018,10 +1038,15 @@ def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding
             )
         )
 
-    def _unwrap_cond_call(expr: ast.expr) -> Optional[ast.Call]:
-        while isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-            expr = expr.operand
-        return expr if isinstance(expr, ast.Call) else None
+    def _extract_cond_calls(expr: ast.expr) -> list[ast.Call]:
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            return _extract_cond_calls(expr.operand)
+        if isinstance(expr, ast.BoolOp):
+            calls: list[ast.Call] = []
+            for val in expr.values:
+                calls.extend(_extract_cond_calls(val))
+            return calls
+        return [expr] if isinstance(expr, ast.Call) else []
 
     def _scan_stmts(stmts: list[ast.stmt], *, current_class: Optional[str] = None) -> None:
         for stmt in stmts:
@@ -1035,16 +1060,14 @@ def _check_unawaited_coroutines(tree: ast.Module, findings: list[DetectedFinding
                 if target_name:
                     _emit_unawaited(call, target_name, "is called as a standalone statement without 'await'")
             elif isinstance(stmt, ast.If):
-                cond_call = _unwrap_cond_call(stmt.test)
-                if cond_call is not None:
+                for cond_call in _extract_cond_calls(stmt.test):
                     target_name = _coro_target_name(cond_call, current_class)
                     if target_name:
                         _emit_unawaited(cond_call, target_name, "is tested directly in an 'if' condition without 'await'")
                 _scan_stmts(stmt.body, current_class=current_class)
                 _scan_stmts(stmt.orelse, current_class=current_class)
             elif isinstance(stmt, ast.While):
-                cond_call = _unwrap_cond_call(stmt.test)
-                if cond_call is not None:
+                for cond_call in _extract_cond_calls(stmt.test):
                     target_name = _coro_target_name(cond_call, current_class)
                     if target_name:
                         _emit_unawaited(cond_call, target_name, "is tested directly in a 'while' condition without 'await'")

@@ -4,6 +4,7 @@ import re
 
 from app.services.analysis_types import DetectedFinding
 from app.services.javascript_analysis_service import (
+    compute_ts_type_block_lines,
     run_js_family_checks,
     scan_js_tokens,
 )
@@ -81,11 +82,16 @@ class TypeScriptAnalysisService:
                         if clean.startswith("type "):
                             type_only_names.add(clean[5:].strip().split(" as ")[-1].strip())
 
+        ts_type_lines = compute_ts_type_block_lines(masked_code)
         for idx, line_text in enumerate(masked_code.splitlines(), start=1):
             if not line_text.strip():
                 continue
 
-            if (type_only_names or type_only_ns_names) and not line_text.lstrip().startswith("import "):
+            if (
+                (type_only_names or type_only_ns_names)
+                and not line_text.lstrip().startswith("import ")
+                and idx not in ts_type_lines
+            ):
                 for tname in sorted(type_only_names):
                     if re.search(
                         rf"(?:\b(?:new|instanceof)\s+{re.escape(tname)}\b|(?<![.\w$]){re.escape(tname)}\s*\()",

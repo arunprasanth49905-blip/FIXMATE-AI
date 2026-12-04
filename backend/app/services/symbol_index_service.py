@@ -93,6 +93,7 @@ class ModuleIndex:
     parse_failed: bool = False
     exports: set[str] = field(default_factory=set)
     default_export: bool = False
+    default_export_name: Optional[str] = None
     re_exports: dict[str, tuple[str, int, str]] = field(default_factory=dict)
     has_wildcard_reexport: bool = False
     has_dynamic_exports: bool = False
@@ -459,12 +460,23 @@ class SymbolIndexService:
         for m in _JS_EXPORT_FN_RE.finditer(masked_code):
             if m.group("is_default"):
                 idx.default_export = True
+                if m.group("name") in idx.functions and idx.default_export_name is None:
+                    idx.default_export_name = m.group("name")
             else:
                 idx.exports.add(m.group("name"))
         for m in _JS_EXPORT_DECL_RE.finditer(masked_code):
             idx.exports.add(m.group(1))
         if _JS_EXPORT_DEFAULT_RE.search(masked_code):
             idx.default_export = True
+            m_def_ident = re.search(
+                r"(?:^|\n)[ \t]*export\s+default\s+([A-Za-z_$][\w$]*)\s*;?", masked_code
+            )
+            if (
+                m_def_ident
+                and m_def_ident.group(1) in idx.functions
+                and idx.default_export_name is None
+            ):
+                idx.default_export_name = m_def_ident.group(1)
 
         # Export lists & re-exports: `export { a, b as c } from './mod'`
         for m in _JS_EXPORT_LIST_RE.finditer(source_code):

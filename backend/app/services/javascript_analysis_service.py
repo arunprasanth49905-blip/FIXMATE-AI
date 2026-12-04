@@ -781,6 +781,28 @@ def run_js_family_checks(
     return findings
 
 
+def compute_ts_type_block_lines(masked_code: str) -> set[int]:
+    """Return 1-based line numbers inside TypeScript `interface`, `type = { ... }`, or `declare` lines/blocks."""
+    type_lines: set[int] = set()
+    brace_depth = 0
+    block_entry_depth: Optional[int] = None
+    type_header_re = re.compile(
+        r"^[ \t]*(?:export\s+)?(?:declare\s+)?(?:interface\b|type\b)"
+    )
+    for idx, line_text in enumerate(masked_code.splitlines(), start=1):
+        is_header = bool(type_header_re.match(line_text))
+        if block_entry_depth is not None or is_header:
+            type_lines.add(idx)
+        opens = line_text.count("{")
+        closes = line_text.count("}")
+        if is_header and block_entry_depth is None and opens > closes:
+            block_entry_depth = brace_depth + 1
+        brace_depth = max(0, brace_depth + opens - closes)
+        if block_entry_depth is not None and brace_depth < block_entry_depth:
+            block_entry_depth = None
+    return type_lines
+
+
 class JavaScriptAnalysisService:
     """Runs deterministic lexical & pattern static checks on JavaScript (.js, .jsx) files."""
 
