@@ -486,6 +486,75 @@ class ProjectGraphService:
                     )
                 )
 
+    def _check_django_url_view_params(
+        self,
+        mod_idx: ModuleIndex,
+        target_idx: ModuleIndex,
+        imp: ImportRef,
+        indices_by_id: dict[int, ModuleIndex],
+        active_by_path: dict[str, int],
+        tsconfig: Optional[TsConfigPaths],
+        findings: list[DetectedFinding],
+    ) -> None:
+        if mod_idx.parsed_tree is None:
+            return
+        alias_to_sig: dict[str, FunctionSignature] = {}
+        for orig_name, local_alias in imp.imported_names:
+            sig = self._resolve_signature_in_module(
+                target_idx, orig_name, indices_by_id, active_by_path, tsconfig
+            )
+            if sig is not None:
+                alias_to_sig[local_alias] = sig
+        if not alias_to_sig:
+            return
+
+        django_url_imported = any(
+            i.module_spec.startswith("django.urls") for i in mod_idx.imports
+        )
+        if not django_url_imported:
+            return
+
+        for node in ast.walk(mod_idx.parsed_tree):
+            if not (isinstance(node, ast.Call) and len(node.args) >= 2):
+                continue
+            fn_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if fn_name != "path":
+                continue
+            route_arg, view_arg = node.args[0], node.args[1]
+            if not (
+                isinstance(route_arg, ast.Constant)
+                and isinstance(route_arg.value, str)
+                and isinstance(view_arg, ast.Name)
+                and view_arg.id in alias_to_sig
+            ):
+                continue
+            sig = alias_to_sig[view_arg.id]
+            if sig.has_kwargs:
+                continue
+            url_params = re.findall(r"<(?:[A-Za-z_]\w*:)?([A-Za-z_]\w*)>", route_arg.value)
+            accepted = set(sig.positional_names) | set(sig.kwonly_names)
+            for up in url_params:
+                if up not in accepted:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="DJANGO005",
+                            title=f"Django URL parameter '{up}' not accepted by view '{view_arg.id}()'",
+                            description=f"URL pattern '{route_arg.value}' captures '{up}', but '{view_arg.id}()' does not accept '{up}' or **kwargs.",
+                            severity="high",
+                            category="django-urls",
+                            line_start=node.lineno,
+                            line_end=getattr(node, "end_lineno", node.lineno),
+                            column_number=node.col_offset + 1,
+                            confidence=0.92,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Add parameter '{up}' to '{view_arg.id}()' or remove it from the URL pattern.",
+                        )
+                    )
+
     def _check_js_ts_calls(
         self,
         mod_idx: ModuleIndex,
@@ -729,6 +798,15 @@ class ProjectGraphService:
                                 ):
                                     if fw_item.rule_id == "SQLA001":
                                         findings_by_file[pf.id].append(fw_item)
+                            self._check_django_url_view_params(
+                                mod_idx,
+                                target_idx,
+                                imp,
+                                indices_by_id,
+                                active_by_path,
+                                tsconfig,
+                                findings_by_file[pf.id],
+                            )
                         for orig_name, _ in imp.imported_names:
                             referenced_exports[tid].add(orig_name)
                             if not emit_for_this_file or imp.is_conditional:
@@ -809,6 +887,15 @@ class ProjectGraphService:
                                 ):
                                     if fw_item.rule_id == "SQLA001":
                                         findings_by_file[pf.id].append(fw_item)
+                            self._check_django_url_view_params(
+                                mod_idx,
+                                target_idx,
+                                imp,
+                                indices_by_id,
+                                active_by_path,
+                                tsconfig,
+                                findings_by_file[pf.id],
+                            )
                         for orig_name, _ in imp.imported_names:
                             if orig_name == "*":
                                 wildcard_or_ns_consumers.add(tid)

@@ -258,6 +258,25 @@ def _collect_python_framework_imports(tree: ast.Module) -> dict[str, object]:
     sqla_text_names: set[str] = set()
     sqla_mod_aliases: set[str] = set()
 
+    django_present = False
+    django_mod_aliases: set[str] = set()
+    django_model_bases: set[str] = set()
+    django_field_names: set[str] = set()
+    django_view_imports = False
+    django_path_names: set[str] = set()
+
+    flask_present = False
+    flask_mod_aliases: set[str] = set()
+    flask_app_names: set[str] = set()
+    flask_context_names: set[str] = set()
+
+    pydantic_present = False
+    pydantic_mod_aliases: set[str] = set()
+    pydantic_model_bases: set[str] = set()
+    pydantic_field_names: set[str] = set()
+    pydantic_validator_names: set[str] = set()
+    pydantic_v2_indicators = False
+
     time_aliases: set[str] = set()
     requests_aliases: set[str] = set()
 
@@ -270,6 +289,17 @@ def _collect_python_framework_imports(tree: ast.Module) -> dict[str, object]:
                 elif alias.name == "sqlalchemy" or alias.name.startswith("sqlalchemy."):
                     sqla_present = True
                     sqla_mod_aliases.add(bound)
+                elif alias.name == "django" or alias.name.startswith("django."):
+                    django_present = True
+                    django_mod_aliases.add(bound)
+                    if alias.name.startswith(("django.http", "django.shortcuts", "django.views")):
+                        django_view_imports = True
+                elif alias.name == "flask" or alias.name.startswith("flask."):
+                    flask_present = True
+                    flask_mod_aliases.add(bound)
+                elif alias.name == "pydantic" or alias.name.startswith("pydantic."):
+                    pydantic_present = True
+                    pydantic_mod_aliases.add(bound)
                 elif alias.name == "time":
                     time_aliases.add(bound)
                 elif alias.name == "requests":
@@ -299,6 +329,40 @@ def _collect_python_framework_imports(tree: ast.Module) -> dict[str, object]:
                         sqla_sync_session_names.add(bound)
                     elif alias.name == "text":
                         sqla_text_names.add(bound)
+            elif mod == "django" or mod.startswith("django."):
+                django_present = True
+                if mod.startswith(("django.http", "django.shortcuts", "django.views", "django.contrib.auth.decorators")):
+                    django_view_imports = True
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name == "models":
+                        django_mod_aliases.add(bound)
+                    elif alias.name == "Model":
+                        django_model_bases.add(bound)
+                    elif alias.name in ("CharField", "ForeignKey", "OneToOneField", "JSONField"):
+                        django_field_names.add(bound)
+                    elif alias.name in ("path", "re_path"):
+                        django_path_names.add(bound)
+            elif mod == "flask" or mod.startswith("flask."):
+                flask_present = True
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name in ("Flask", "Blueprint"):
+                        flask_app_names.add(bound)
+                    elif alias.name in ("request", "g", "session"):
+                        flask_context_names.add(bound)
+            elif mod == "pydantic" or mod.startswith("pydantic."):
+                pydantic_present = True
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name in ("BaseModel", "BaseSettings"):
+                        pydantic_model_bases.add(bound)
+                    elif alias.name == "Field":
+                        pydantic_field_names.add(bound)
+                    elif alias.name in ("field_validator", "validator"):
+                        pydantic_validator_names.add(bound)
+                    if alias.name in ("ConfigDict", "field_validator", "model_validator", "computed_field"):
+                        pydantic_v2_indicators = True
 
     return {
         "fastapi_present": bool(
@@ -314,6 +378,22 @@ def _collect_python_framework_imports(tree: ast.Module) -> dict[str, object]:
         "sqla_sync_session_names": sqla_sync_session_names,
         "sqla_text_names": sqla_text_names,
         "sqla_mod_aliases": sqla_mod_aliases,
+        "django_present": django_present,
+        "django_mod_aliases": django_mod_aliases,
+        "django_model_bases": django_model_bases,
+        "django_field_names": django_field_names,
+        "django_view_imports": django_view_imports,
+        "django_path_names": django_path_names,
+        "flask_present": flask_present,
+        "flask_mod_aliases": flask_mod_aliases,
+        "flask_app_names": flask_app_names,
+        "flask_context_names": flask_context_names,
+        "pydantic_present": pydantic_present,
+        "pydantic_mod_aliases": pydantic_mod_aliases,
+        "pydantic_model_bases": pydantic_model_bases,
+        "pydantic_field_names": pydantic_field_names,
+        "pydantic_validator_names": pydantic_validator_names,
+        "pydantic_v2_indicators": pydantic_v2_indicators,
         "time_aliases": time_aliases,
         "requests_aliases": requests_aliases,
     }
@@ -745,13 +825,555 @@ def _analyze_sqlalchemy(
                 )
 
 
+def _is_unsafe_sql_expr(expr: ast.AST) -> bool:
+    return isinstance(expr, ast.JoinedStr) or (
+        isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod))
+    ) or (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "format"
+    )
+
+
+def _stmts_always_return_or_raise(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Return, ast.Raise)):
+            return True
+        if isinstance(stmt, ast.If) and stmt.orelse:
+            if _stmts_always_return_or_raise(stmt.body) and _stmts_always_return_or_raise(stmt.orelse):
+                return True
+        elif isinstance(stmt, ast.Try):
+            if _stmts_always_return_or_raise(stmt.finalbody):
+                return True
+            if _stmts_always_return_or_raise(stmt.body) and stmt.handlers and all(
+                _stmts_always_return_or_raise(h.body) for h in stmt.handlers
+            ):
+                return True
+    return False
+
+
+def _has_yield(fn: ast.AST) -> bool:
+    return any(isinstance(sub, (ast.Yield, ast.YieldFrom)) for sub in ast.walk(fn))
+
+
+def _is_mutable_literal_expr(expr: Optional[ast.AST]) -> bool:
+    if isinstance(expr, (ast.List, ast.Dict, ast.Set)):
+        return True
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in ("list", "dict", "set"):
+        return not expr.args and not expr.keywords
+    return False
+
+
+def _analyze_django(
+    tree: ast.Module, imp_info: dict[str, object], findings: list[DetectedFinding]
+) -> None:
+    if not imp_info["django_present"]:
+        return
+
+    django_mods: set[str] = imp_info["django_mod_aliases"]  # type: ignore[assignment]
+    model_bases: set[str] = imp_info["django_model_bases"]  # type: ignore[assignment]
+    path_names: set[str] = imp_info["django_path_names"]  # type: ignore[assignment]
+    view_imports: bool = bool(imp_info["django_view_imports"])
+
+    # DJANGO001: raw SQL interpolation in objects.raw(...) or cursor.execute(...)
+    cursor_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            if isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "cursor":
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        cursor_vars.add(t.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if (
+                    isinstance(item.optional_vars, ast.Name)
+                    and isinstance(item.context_expr, ast.Call)
+                    and isinstance(item.context_expr.func, ast.Attribute)
+                    and item.context_expr.func.attr == "cursor"
+                ):
+                    cursor_vars.add(item.optional_vars.id)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
+            chain = _attr_chain(node.func)
+            if (
+                (len(chain) >= 2 and chain[-2] == "objects" and chain[-1] == "raw")
+                or (
+                    len(chain) >= 2
+                    and ("cursor" in chain[-2].lower() or chain[-2] in cursor_vars)
+                    and chain[-1] == "execute"
+                )
+            ) and _is_unsafe_sql_expr(node.args[0]):
+                findings.append(
+                    DetectedFinding(
+                        rule_id="DJANGO001",
+                        title="Unsafe SQL string interpolation in Django query",
+                        description="Interpolating variables into raw() or cursor.execute() risks SQL injection.",
+                        severity="high",
+                        category="django-security",
+                        line_start=node.lineno,
+                        line_end=getattr(node, "end_lineno", node.lineno),
+                        column_number=node.col_offset + 1,
+                        confidence=0.95,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Pass parameters via the second argument list (e.g. `raw('... %s', [val])`).",
+                    )
+                )
+
+    # DJANGO002 & DJANGO003: Model field declarations inside subclasses of models.Model / Model
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            is_model = any(
+                (isinstance(b, ast.Name) and b.id in model_bases)
+                or (isinstance(b, ast.Attribute) and b.attr == "Model")
+                for b in stmt.bases
+            )
+            if not is_model:
+                continue
+            for item in stmt.body:
+                call_node: Optional[ast.Call] = None
+                if isinstance(item, ast.Assign) and isinstance(item.value, ast.Call):
+                    call_node = item.value
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.value, ast.Call):
+                    call_node = item.value
+                if call_node is None:
+                    continue
+                fname = (
+                    call_node.func.attr
+                    if isinstance(call_node.func, ast.Attribute)
+                    else (call_node.func.id if isinstance(call_node.func, ast.Name) else "")
+                )
+                kw_names = {kw.arg for kw in call_node.keywords if kw.arg}
+                if fname == "CharField" and "max_length" not in kw_names:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="DJANGO002",
+                            title="Django CharField missing required max_length",
+                            description="CharField requires a max_length argument in Django models.",
+                            severity="high",
+                            category="django-model",
+                            line_start=call_node.lineno,
+                            line_end=getattr(call_node, "end_lineno", call_node.lineno),
+                            column_number=call_node.col_offset + 1,
+                            confidence=0.95,
+                            detection_source="Static Analysis",
+                            suggested_resolution="Specify `max_length=<int>` on CharField.",
+                        )
+                    )
+                elif fname in ("ForeignKey", "OneToOneField") and "on_delete" not in kw_names:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="DJANGO002",
+                            title=f"Django {fname} missing required on_delete",
+                            description=f"{fname} requires an explicit on_delete handler (e.g. models.CASCADE).",
+                            severity="high",
+                            category="django-model",
+                            line_start=call_node.lineno,
+                            line_end=getattr(call_node, "end_lineno", call_node.lineno),
+                            column_number=call_node.col_offset + 1,
+                            confidence=0.95,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Specify `on_delete=models.CASCADE` (or appropriate policy) on {fname}.",
+                        )
+                    )
+                for kw in call_node.keywords:
+                    if kw.arg == "default" and _is_mutable_literal_expr(kw.value):
+                        findings.append(
+                            DetectedFinding(
+                                rule_id="DJANGO003",
+                                title="Mutable literal default in Django model field",
+                                description="Using a mutable default ([] or {}) shares state across model instances.",
+                                severity="medium",
+                                category="django-model",
+                                line_start=call_node.lineno,
+                                line_end=getattr(call_node, "end_lineno", call_node.lineno),
+                                column_number=call_node.col_offset + 1,
+                                confidence=0.95,
+                                detection_source="Static Analysis",
+                                suggested_resolution="Pass a callable such as `default=list` or `default=dict`.",
+                            )
+                        )
+
+        # DJANGO004: View function missing return on fallthrough path
+        if (
+            view_imports
+            and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.args.args
+            and stmt.args.args[0].arg == "request"
+            and not _has_yield(stmt)
+            and not _stmts_always_return_or_raise(stmt.body)
+        ):
+            findings.append(
+                DetectedFinding(
+                    rule_id="DJANGO004",
+                    title=f"Django view '{stmt.name}' may return None",
+                    description=f"View '{stmt.name}' does not return an HttpResponse on all control-flow paths.",
+                    severity="high",
+                    category="django-view",
+                    line_start=stmt.lineno,
+                    line_end=stmt.lineno,
+                    column_number=stmt.col_offset + 1,
+                    confidence=0.88,
+                    detection_source="Static Analysis",
+                    suggested_resolution=f"Ensure '{stmt.name}' returns an HttpResponse (or raises) on every path.",
+                )
+            )
+
+    # DJANGO005: duplicate route strings in urlpatterns
+    seen_url_paths: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_call_to(node, path_names, django_mods, "path"):
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                route_str = node.args[0].value
+                if route_str in seen_url_paths:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="DJANGO005",
+                            title=f"Duplicate Django URL pattern '{route_str}'",
+                            description=f"URL pattern '{route_str}' duplicates line {seen_url_paths[route_str]} and shadows the later view.",
+                            severity="medium",
+                            category="django-urls",
+                            line_start=node.lineno,
+                            line_end=getattr(node, "end_lineno", node.lineno),
+                            column_number=node.col_offset + 1,
+                            confidence=0.9,
+                            detection_source="Static Analysis",
+                            suggested_resolution="Use distinct URL route patterns or consolidate the route.",
+                        )
+                    )
+                else:
+                    seen_url_paths[route_str] = node.lineno
+
+
+def _analyze_flask(
+    tree: ast.Module, imp_info: dict[str, object], findings: list[DetectedFinding]
+) -> None:
+    if not imp_info["flask_present"]:
+        return
+
+    ctx_names: set[str] = imp_info["flask_context_names"]  # type: ignore[assignment]
+    seen_routes: dict[tuple[str, str, str], int] = {}
+
+    # FLASK004: request/g/session accessed at module top level outside `with` context
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith, ast.Import, ast.ImportFrom)):
+            continue
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in ctx_names:
+                findings.append(
+                    DetectedFinding(
+                        rule_id="FLASK004",
+                        title=f"Flask '{sub.value.id}' accessed outside request/app context",
+                        description=f"Accessing Flask context proxy '{sub.value.id}.{sub.attr}' at module import time raises RuntimeError.",
+                        severity="high",
+                        category="flask-context",
+                        line_start=sub.lineno,
+                        line_end=getattr(sub, "end_lineno", sub.lineno),
+                        column_number=sub.col_offset + 1,
+                        confidence=0.92,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Move '{sub.value.id}.{sub.attr}' inside a route handler or `with app.test_request_context():`.",
+                    )
+                )
+                break
+
+    for node in ast.walk(tree):
+        # FLASK002: app.run(debug=True)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run":
+            for kw in node.keywords:
+                if kw.arg == "debug" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="FLASK002",
+                            title="Flask app.run(debug=True) enabled",
+                            description="Running Flask with debug=True enables the interactive Werkzeug debugger.",
+                            severity="high",
+                            category="flask-security",
+                            line_start=node.lineno,
+                            line_end=getattr(node, "end_lineno", node.lineno),
+                            column_number=node.col_offset + 1,
+                            confidence=0.95,
+                            detection_source="Static Analysis",
+                            suggested_resolution="Disable `debug=True` in application code or read it from environment configuration.",
+                        )
+                    )
+
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+
+        for dec in node.decorator_list:
+            if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and isinstance(dec.func.value, ast.Name)):
+                continue
+            target_obj = dec.func.value.id
+            dec_attr = dec.func.attr
+
+            # FLASK005: errorhandler missing exception parameter
+            if dec_attr == "errorhandler":
+                if not node.args.args and not node.args.vararg:
+                    findings.append(
+                        DetectedFinding(
+                            rule_id="FLASK005",
+                            title=f"Flask errorhandler '{node.name}' missing error parameter",
+                            description="Flask invokes error handlers with the exception/error argument.",
+                            severity="high",
+                            category="flask-bug",
+                            line_start=node.lineno,
+                            line_end=node.lineno,
+                            column_number=node.col_offset + 1,
+                            confidence=0.95,
+                            detection_source="Static Analysis",
+                            suggested_resolution=f"Add an `error` parameter to '{node.name}(error)'.",
+                        )
+                    )
+                continue
+
+            if dec_attr not in ({"route"} | _FASTAPI_HTTP_METHODS):
+                continue
+
+            # FLASK001: route handler missing return statement
+            if not _has_yield(node) and not _stmts_always_return_or_raise(node.body):
+                findings.append(
+                    DetectedFinding(
+                        rule_id="FLASK001",
+                        title=f"Flask route '{node.name}' may return None",
+                        description=f"Flask route handler '{node.name}' does not return a response on all paths.",
+                        severity="high",
+                        category="flask-bug",
+                        line_start=node.lineno,
+                        line_end=node.lineno,
+                        column_number=node.col_offset + 1,
+                        confidence=0.9,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Return a valid Flask response (or raise/abort) on all paths in '{node.name}'.",
+                    )
+                )
+
+            # FLASK003: duplicate route path + HTTP method
+            if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                rpath = dec.args[0].value
+                methods: list[str] = [dec_attr.upper()] if dec_attr != "route" else ["GET"]
+                if dec_attr == "route":
+                    for kw in dec.keywords:
+                        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                            parsed_m = [
+                                elt.value.upper()
+                                for elt in kw.value.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            ]
+                            if parsed_m:
+                                methods = parsed_m
+                for m_name in methods:
+                    rkey = (target_obj, m_name, rpath)
+                    if rkey in seen_routes:
+                        findings.append(
+                            DetectedFinding(
+                                rule_id="FLASK003",
+                                title=f"Duplicate Flask route '{m_name} {rpath}'",
+                                description=f"Route '{m_name} {rpath}' on '{target_obj}' duplicates line {seen_routes[rkey]}.",
+                                severity="medium",
+                                category="flask-config",
+                                line_start=node.lineno,
+                                line_end=node.lineno,
+                                column_number=node.col_offset + 1,
+                                confidence=0.9,
+                                detection_source="Static Analysis",
+                                suggested_resolution="Use distinct route paths or HTTP methods.",
+                            )
+                        )
+                    else:
+                        seen_routes[rkey] = node.lineno
+
+
+def _analyze_pydantic(
+    tree: ast.Module, imp_info: dict[str, object], findings: list[DetectedFinding]
+) -> None:
+    if not imp_info["pydantic_present"]:
+        return
+
+    model_bases: set[str] = imp_info["pydantic_model_bases"]  # type: ignore[assignment]
+    field_names: set[str] = imp_info["pydantic_field_names"]  # type: ignore[assignment]
+    validator_names: set[str] = imp_info["pydantic_validator_names"]  # type: ignore[assignment]
+    pyd_mods: set[str] = imp_info["pydantic_mod_aliases"]  # type: ignore[assignment]
+    v2_present: bool = bool(imp_info["pydantic_v2_indicators"])
+
+    # Also detect v2 usage via `model_config =` or `model_dump(` in the file
+    if not v2_present:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "model_config" for t in node.targets
+            ):
+                v2_present = True
+                break
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "model_dump":
+                v2_present = True
+                break
+
+    # PYDANTIC004: Field(default=..., default_factory=...)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_call_to(node, field_names, pyd_mods, "Field"):
+            kw_names = {kw.arg for kw in node.keywords if kw.arg}
+            if "default" in kw_names and "default_factory" in kw_names:
+                findings.append(
+                    DetectedFinding(
+                        rule_id="PYDANTIC004",
+                        title="Pydantic Field specifies both default and default_factory",
+                        description="Specifying both 'default' and 'default_factory' in Field() raises a TypeError.",
+                        severity="high",
+                        category="pydantic-bug",
+                        line_start=node.lineno,
+                        line_end=getattr(node, "end_lineno", node.lineno),
+                        column_number=node.col_offset + 1,
+                        confidence=0.98,
+                        detection_source="Static Analysis",
+                        suggested_resolution="Remove either `default` or `default_factory` from Field().",
+                    )
+                )
+
+    model_var_names: set[str] = set()
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        is_model = any(
+            (isinstance(b, ast.Name) and b.id in model_bases)
+            or (isinstance(b, ast.Attribute) and b.attr in ("BaseModel", "BaseSettings"))
+            for b in stmt.bases
+        )
+        if not is_model:
+            continue
+
+        has_config_class = False
+        has_model_config = False
+        model_config_line = stmt.lineno
+
+        for item in stmt.body:
+            if isinstance(item, ast.ClassDef) and item.name == "Config":
+                has_config_class = True
+            elif isinstance(item, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "model_config" for t in item.targets
+            ):
+                has_model_config = True
+                model_config_line = item.lineno
+
+            # PYDANTIC001: non-callable literal passed to Field(default_factory=...)
+            # Ordinary mutable defaults (e.g. `tags: list = []`) are deep-copied per instance by Pydantic
+            # and are intentionally not flagged as shared-state bugs.
+            if (
+                isinstance(item, ast.AnnAssign)
+                and isinstance(item.value, ast.Call)
+                and _is_call_to(item.value, field_names, pyd_mods, "Field")
+            ):
+                for kw in item.value.keywords:
+                    if kw.arg == "default_factory" and (
+                        isinstance(kw.value, (ast.List, ast.Dict, ast.Set, ast.Tuple, ast.Constant))
+                    ):
+                        findings.append(
+                            DetectedFinding(
+                                rule_id="PYDANTIC001",
+                                title="Non-callable literal passed to Pydantic Field(default_factory=...)",
+                                description="Field(default_factory=...) requires a zero-argument callable (such as list or dict), not a literal value.",
+                                severity="high",
+                                category="pydantic-model",
+                                line_start=item.lineno,
+                                line_end=getattr(item, "end_lineno", item.lineno),
+                                column_number=item.col_offset + 1,
+                                confidence=0.95,
+                                detection_source="Static Analysis",
+                                suggested_resolution="Pass a callable such as `Field(default_factory=list)` or `Field(default_factory=dict)`.",
+                            )
+                        )
+
+            # PYDANTIC002: validator method with 0 params or `self` instead of `cls`
+            if isinstance(item, ast.FunctionDef):
+                is_field_val = any(
+                    isinstance(d, ast.Call)
+                    and (
+                        _is_call_to(d, validator_names, pyd_mods, "field_validator")
+                        or _is_call_to(d, validator_names, pyd_mods, "validator")
+                    )
+                    for d in item.decorator_list
+                )
+                if is_field_val:
+                    first_arg = item.args.args[0].arg if item.args.args else None
+                    if first_arg is None or first_arg == "self":
+                        findings.append(
+                            DetectedFinding(
+                                rule_id="PYDANTIC002",
+                                title=f"Pydantic validator '{item.name}' has invalid signature",
+                                description="Field validators receive `(cls, v, ...)` rather than `self` or zero parameters.",
+                                severity="high",
+                                category="pydantic-validator",
+                                line_start=item.lineno,
+                                line_end=item.lineno,
+                                column_number=item.col_offset + 1,
+                                confidence=0.92,
+                                detection_source="Static Analysis",
+                                suggested_resolution=f"Use `def {item.name}(cls, v):` on the validator.",
+                            )
+                        )
+
+        if has_config_class and has_model_config:
+            findings.append(
+                DetectedFinding(
+                    rule_id="PYDANTIC003",
+                    title=f"Pydantic model '{stmt.name}' mixes Config and model_config",
+                    description="In Pydantic v2, defining both `class Config` and `model_config` raises PydanticUserError.",
+                    severity="high",
+                    category="pydantic-config",
+                    line_start=model_config_line,
+                    line_end=model_config_line,
+                    column_number=1,
+                    confidence=0.95,
+                    detection_source="Static Analysis",
+                    suggested_resolution="Use only `model_config = ConfigDict(...)` in Pydantic v2.",
+                )
+            )
+
+        # Track instances of this BaseModel class for PYDANTIC005
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == stmt.name:
+                    model_var_names.add(node.targets[0].id)
+            elif isinstance(node, ast.arg) and node.annotation is not None and stmt.name in ast.dump(node.annotation):
+                model_var_names.add(node.arg)
+
+    # PYDANTIC005: deprecated v1 .dict() / .json() on BaseModel when v2 APIs are active
+    if v2_present and model_var_names:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in model_var_names
+                and node.func.attr in ("dict", "json")
+            ):
+                replacement = "model_dump()" if node.func.attr == "dict" else "model_dump_json()"
+                findings.append(
+                    DetectedFinding(
+                        rule_id="PYDANTIC005",
+                        title=f"Deprecated Pydantic v1 '.{node.func.attr}()' in v2 module",
+                        description=f"Method '.{node.func.attr}()' is deprecated in Pydantic v2.",
+                        severity="low",
+                        category="pydantic-v2",
+                        line_start=node.lineno,
+                        line_end=getattr(node, "end_lineno", node.lineno),
+                        column_number=node.col_offset + 1,
+                        confidence=0.9,
+                        detection_source="Static Analysis",
+                        suggested_resolution=f"Use '.{replacement}' in Pydantic v2.",
+                    )
+                )
+
+
 def analyze_python_frameworks(
     tree: ast.Module,
     external_async_session_deps: Optional[set[str]] = None,
 ) -> list[DetectedFinding]:
-    """Run FastAPI and SQLAlchemy static checks on a parsed Python AST."""
+    """Run FastAPI, SQLAlchemy, Django, Flask, and Pydantic static checks on a parsed Python AST."""
     imp_info = _collect_python_framework_imports(tree)
     findings: list[DetectedFinding] = []
     _analyze_fastapi(tree, imp_info, findings)
     _analyze_sqlalchemy(tree, imp_info, findings, external_async_session_deps=external_async_session_deps)
+    _analyze_django(tree, imp_info, findings)
+    _analyze_flask(tree, imp_info, findings)
+    _analyze_pydantic(tree, imp_info, findings)
     return findings
