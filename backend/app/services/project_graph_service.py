@@ -9,6 +9,7 @@ from typing import Optional
 from app.models.project_file import ProjectFile
 from app.services.analysis_types import DetectedFinding
 from app.services.framework_analysis_service import analyze_python_frameworks
+from app.services.fullstack_integration_service import analyze_fullstack_integration
 from app.services.javascript_analysis_service import compute_ts_type_block_lines
 from app.services.symbol_index_service import (
     FunctionSignature,
@@ -1057,5 +1058,11 @@ class ProjectGraphService:
                             suggested_resolution=f"Verify whether '{sym}' is part of an external API or can be removed.",
                         )
                     )
+
+        fs_findings = analyze_fullstack_integration(
+            list(indices_by_id.values()), target_file_ids=target_file_ids
+        )
+        for fid, fs_items in fs_findings.items():
+            findings_by_file[fid].extend(fs_items)
 
         return dict(findings_by_file), dict(edges)
