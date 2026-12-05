@@ -71,7 +71,10 @@ async def generate_repair(
     db: Session = Depends(get_db),
 ) -> RepairRead:
     """Generate an AI-assisted code repair proposal for an authorized BugFinding."""
-    DomainService.assert_project_access(db, payload.project_id, current_user)
+    project = DomainService.assert_project_access(db, payload.project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        storage.hydrate_local_workspace(db, project, request.app.state.path_security)
     gemini_repair = GeminiRepairService(request.app.state.settings)
     repair = await RepairService.generate_repair(
         db,
@@ -173,13 +176,18 @@ async def apply_repair(
     db: Session = Depends(get_db),
 ) -> RepairRead:
     """Atomically apply an explicitly approved repair after ownership & SHA-256 checks."""
-    DomainService.assert_repair_access(db, repair_id, current_user)
+    repair_obj = DomainService.assert_repair_access(db, repair_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote and repair_obj.project_id is not None:
+        proj = DomainService.get_project(db, repair_obj.project_id)
+        storage.hydrate_local_workspace(db, proj, request.app.state.path_security)
     repair = RepairService.apply_repair(
         db,
         repair_id,
         payload.expected_original_sha256,
         settings=request.app.state.settings,
         path_security=request.app.state.path_security,
+        storage=storage,
     )
     return RepairService.serialize_repair(repair)
 
@@ -192,7 +200,11 @@ async def verify_repair(
     db: Session = Depends(get_db),
 ) -> RepairVerifyResponse:
     """Re-run deterministic static analysis on an applied repair after ownership check."""
-    DomainService.assert_repair_access(db, repair_id, current_user)
+    repair_obj = DomainService.assert_repair_access(db, repair_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote and repair_obj.project_id is not None:
+        proj = DomainService.get_project(db, repair_obj.project_id)
+        storage.hydrate_local_workspace(db, proj, request.app.state.path_security)
     return RepairService.verify_repair(
         db,
         repair_id,
@@ -210,7 +222,11 @@ async def rollback_repair(
     db: Session = Depends(get_db),
 ) -> RepairRead:
     """Safely restore original file version after ownership and SHA-256 checks."""
-    DomainService.assert_repair_access(db, repair_id, current_user)
+    repair_obj = DomainService.assert_repair_access(db, repair_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote and repair_obj.project_id is not None:
+        proj = DomainService.get_project(db, repair_obj.project_id)
+        storage.hydrate_local_workspace(db, proj, request.app.state.path_security)
     repair = RepairService.rollback_repair(
         db,
         repair_id,
@@ -218,6 +234,7 @@ async def rollback_repair(
         settings=request.app.state.settings,
         path_security=request.app.state.path_security,
         notes=payload.notes,
+        storage=storage,
     )
     return RepairService.serialize_repair(repair)
 

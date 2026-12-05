@@ -85,11 +85,16 @@ async def update_project(
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_project(
     project_id: int,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> None:
-    """Delete a project after ownership verification."""
-    DomainService.assert_project_access(db, project_id, current_user)
+    """Delete a project after ownership verification and remove remote objects."""
+    project = DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        for pf in DomainService.list_project_files(db, project_id):
+            storage.delete_object(project.owner_id, project_id, pf.relative_path, strict=True)
     DomainService.delete_project(db, project_id)
 
 
@@ -141,12 +146,14 @@ async def create_managed_file(
 ) -> ProjectFileRead:
     """Create a new source file inside the authorized project's managed workspace."""
     DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
     pf = DomainService.create_managed_file(
         db,
         project_id,
         payload,
         settings=request.app.state.settings,
         path_security=request.app.state.path_security,
+        storage=storage,
     )
     return ProjectFileRead.model_validate(pf)
 
@@ -177,12 +184,14 @@ async def upload_managed_files(
                 status_code=413,
             )
 
+    storage = getattr(request.app.state, "storage_service", None)
     return DomainService.upload_managed_files(
         db,
         project_id,
         payload,
         settings=request.app.state.settings,
         path_security=request.app.state.path_security,
+        storage=storage,
     )
 
 
@@ -195,7 +204,13 @@ async def read_project_file_content(
     db: Session = Depends(get_db),
 ) -> FileContentResponse:
     """Read UTF-8 content of an active file in the authorized project's managed workspace."""
-    DomainService.assert_project_access(db, project_id, current_user)
+    project = DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        pf = DomainService.get_project_file(db, project_id, file_id)
+        storage.hydrate_local_workspace(
+            db, project, request.app.state.path_security, relative_paths=[pf.relative_path]
+        )
     return DomainService.read_project_file_content(
         db,
         project_id,
@@ -215,7 +230,13 @@ async def update_project_file_content(
     db: Session = Depends(get_db),
 ) -> FileContentResponse:
     """Atomically save edited UTF-8 content to an existing managed project file."""
-    DomainService.assert_project_access(db, project_id, current_user)
+    project = DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        pf = DomainService.get_project_file(db, project_id, file_id)
+        storage.hydrate_local_workspace(
+            db, project, request.app.state.path_security, relative_paths=[pf.relative_path]
+        )
     return DomainService.update_project_file_content(
         db,
         project_id,
@@ -223,6 +244,7 @@ async def update_project_file_content(
         payload,
         settings=request.app.state.settings,
         path_security=request.app.state.path_security,
+        storage=storage,
     )
 
 
@@ -235,7 +257,11 @@ async def delete_project_file(
     db: Session = Depends(get_db),
 ) -> None:
     """Delete a managed file from the authorized project workspace."""
-    DomainService.assert_project_access(db, project_id, current_user)
+    project = DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        rel_path = DomainService.get_project_file(db, project_id, file_id).relative_path
+        storage.delete_object(project.owner_id, project_id, rel_path, strict=True)
     DomainService.delete_project_file(
         db, project_id, file_id, path_security=request.app.state.path_security
     )
@@ -249,7 +275,10 @@ async def scan_project_files(
     db: Session = Depends(get_db),
 ) -> FileScanResponse:
     """Safely discover and index supported source files for an authorized project."""
-    DomainService.assert_project_access(db, project_id, current_user)
+    project = DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        storage.hydrate_local_workspace(db, project, request.app.state.path_security)
     discovery = FileDiscoveryService(
         request.app.state.settings,
         request.app.state.path_security,
@@ -270,7 +299,10 @@ async def analyze_project(
     db: Session = Depends(get_db),
 ) -> CodeAnalysisRead:
     """Run static and optional Gemini-assisted bug detection on authorized project files."""
-    DomainService.assert_project_access(db, project_id, current_user)
+    project = DomainService.assert_project_access(db, project_id, current_user)
+    storage = getattr(request.app.state, "storage_service", None)
+    if storage is not None and storage.is_remote:
+        storage.hydrate_local_workspace(db, project, request.app.state.path_security)
     opts = payload or AnalyzeProjectRequest()
     analyzer = CodeAnalysisService(
         request.app.state.settings,

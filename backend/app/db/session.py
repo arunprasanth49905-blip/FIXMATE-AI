@@ -20,24 +20,49 @@ logger = get_logger(__name__)
 
 
 def build_sqlite_url(sqlite_path: str) -> str:
-    """Convert a filesystem path or ':memory:' into a SQLAlchemy SQLite URL."""
-    if sqlite_path == ":memory:":
+    """Convert a filesystem path, ':memory:', or existing URL into a SQLAlchemy URL."""
+    stripped = sqlite_path.strip()
+    if stripped.startswith(("sqlite:///", "postgresql://", "postgres://", "postgresql+psycopg://")):
+        if stripped.lower().startswith("postgres://"):
+            return "postgresql+psycopg://" + stripped[len("postgres://") :]
+        if stripped.lower().startswith("postgresql://"):
+            return "postgresql+psycopg://" + stripped[len("postgresql://") :]
+        return stripped
+    if stripped == ":memory:":
         return "sqlite:///:memory:"
-    normalized = Path(sqlite_path).as_posix()
+    normalized = Path(stripped).as_posix()
     return f"sqlite:///{normalized}"
 
 
-def create_db_engine(sqlite_path: str, echo: bool = False) -> Engine:
-    """Create a configured SQLAlchemy 2.0 Engine for SQLite."""
-    if sqlite_path != ":memory:":
-        Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+def create_db_engine(database_url_or_path: str, echo: bool = False) -> Engine:
+    """Create a configured SQLAlchemy 2.0 Engine for SQLite or PostgreSQL."""
+    url = build_sqlite_url(database_url_or_path)
+    lower_url = url.lower()
 
-    url = build_sqlite_url(sqlite_path)
+    if lower_url.startswith("postgresql+psycopg://"):
+        connect_args: dict[str, Any] = {}
+        is_local_pg = "@localhost" in lower_url or "@127.0.0.1" in lower_url
+        if not is_local_pg and "sslmode=" not in lower_url:
+            connect_args["sslmode"] = "require"
+        return create_engine(
+            url,
+            echo=echo,
+            pool_pre_ping=True,
+            pool_size=5,
+            max_overflow=5,
+            pool_recycle=300,
+            connect_args=connect_args,
+        )
+
+    if url != "sqlite:///:memory:":
+        sqlite_file = url[len("sqlite:///") :]
+        Path(sqlite_file).parent.mkdir(parents=True, exist_ok=True)
+
     engine_kwargs: dict[str, Any] = {
         "echo": echo,
         "connect_args": {"check_same_thread": False, "timeout": 15.0},
     }
-    if sqlite_path == ":memory:":
+    if url == "sqlite:///:memory:":
         engine_kwargs["poolclass"] = StaticPool
 
     engine = create_engine(url, **engine_kwargs)
@@ -131,21 +156,27 @@ def get_db(request: Request) -> Iterator[Session]:
 
 
 def check_db_health(engine: Engine) -> dict[str, Any]:
-    """Verify SQLite connectivity via SQLAlchemy engine."""
+    """Verify database connectivity via SQLAlchemy engine for SQLite or PostgreSQL."""
+    dialect_name = engine.dialect.name
     try:
         with engine.connect() as conn:
             result = conn.execute(text("SELECT 1")).scalar()
             ok = result == 1
+            if dialect_name == "postgresql":
+                pg_ver = conn.execute(text("SHOW server_version")).scalar()
+                db_version = str(pg_ver or "postgresql")
+            else:
+                db_version = sqlite3.sqlite_version
             return {
                 "status": "connected" if ok else "degraded",
-                "engine": "sqlite",
-                "sqlite_version": sqlite3.sqlite_version,
+                "engine": dialect_name,
+                "sqlite_version": db_version,
             }
     except SQLAlchemyError as exc:
         logger.error("SQLAlchemy health check failed: %s", exc)
         return {
             "status": "error",
-            "engine": "sqlite",
-            "sqlite_version": sqlite3.sqlite_version,
+            "engine": dialect_name,
+            "sqlite_version": sqlite3.sqlite_version if dialect_name == "sqlite" else "unavailable",
             "error": "Database connectivity check failed.",
         }

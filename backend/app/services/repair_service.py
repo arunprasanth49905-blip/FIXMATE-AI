@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 import difflib
 import hashlib
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,6 +28,9 @@ from app.services.analysis_types import DetectedFinding
 from app.services.domain_service import DomainService, _commit_or_raise
 from app.services.gemini_repair_service import GeminiRepairService
 from app.services.path_security import PathSecurityService
+
+if TYPE_CHECKING:
+    from app.services.storage_service import StorageService
 from app.services.static_analysis_service import StaticAnalysisService
 
 
@@ -381,6 +384,7 @@ class RepairService:
         *,
         settings: Settings,
         path_security: PathSecurityService,
+        storage: Optional["StorageService"] = None,
     ) -> Repair:
         repair = DomainService.get_repair(db, repair_id)
 
@@ -492,9 +496,30 @@ class RepairService:
             )
         )
 
+        if storage is not None and storage.is_remote:
+            try:
+                storage.upload_bytes(project.owner_id, project.id, pf.relative_path, proposed_bytes)
+            except Exception:
+                db.rollback()
+                try:
+                    path_security.safe_atomic_update_file(
+                        project_root,
+                        pf.relative_path,
+                        backup_bytes,
+                        settings.max_file_size_bytes,
+                    )
+                except Exception:
+                    pass
+                raise
+
         try:
             _commit_or_raise(db)
         except Exception:
+            if storage is not None and storage.is_remote:
+                try:
+                    storage.upload_bytes(project.owner_id, project.id, pf.relative_path, backup_bytes)
+                except Exception:
+                    pass
             try:
                 path_security.safe_atomic_update_file(
                     project_root,
@@ -635,6 +660,7 @@ class RepairService:
         settings: Settings,
         path_security: PathSecurityService,
         notes: Optional[str] = None,
+        storage: Optional["StorageService"] = None,
     ) -> Repair:
         repair = DomainService.get_repair(db, repair_id)
         if repair.application_status == "rolled_back":
@@ -742,9 +768,32 @@ class RepairService:
             )
         )
 
+        if storage is not None and storage.is_remote:
+            try:
+                storage.upload_bytes(project.owner_id, project.id, pf.relative_path, backup_bytes)
+            except Exception:
+                db.rollback()
+                try:
+                    path_security.safe_atomic_update_file(
+                        project_root,
+                        pf.relative_path,
+                        proposed_bytes,
+                        settings.max_file_size_bytes,
+                    )
+                except Exception:
+                    pass
+                raise
+
         try:
             _commit_or_raise(db)
         except Exception:
+            if storage is not None and storage.is_remote:
+                try:
+                    storage.upload_bytes(
+                        project.owner_id, project.id, pf.relative_path, proposed_bytes
+                    )
+                except Exception:
+                    pass
             try:
                 path_security.safe_atomic_update_file(
                     project_root,

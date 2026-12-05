@@ -5,7 +5,7 @@ import hashlib
 import re
 import shutil
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -43,6 +43,9 @@ from app.schemas.domain import (
     RepairUpdate,
 )
 from app.services.path_security import PathSecurityService
+
+if TYPE_CHECKING:
+    from app.services.storage_service import StorageService
 
 
 def _commit_or_raise(db: Session, duplicate_message: str = "Record already exists.") -> None:
@@ -356,6 +359,7 @@ class DomainService:
         payload: ManagedFileCreateRequest,
         settings: Settings,
         path_security: PathSecurityService,
+        storage: Optional["StorageService"] = None,
     ) -> ProjectFile:
         project = DomainService.get_project(db, project_id)
         project_root = path_security.validate_project_root(project.root_path)
@@ -373,9 +377,21 @@ class DomainService:
             db, project_id, safe_rel, raw_bytes, path_security
         )
         project.updated_at = datetime.now(timezone.utc)
+        if storage is not None and storage.is_remote:
+            try:
+                storage.upload_bytes(project.owner_id, project_id, safe_rel, raw_bytes)
+            except Exception:
+                db.rollback()
+                try:
+                    created_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         try:
             _commit_or_raise(db, duplicate_message=f"File '{safe_rel}' already exists.")
         except Exception:
+            if storage is not None and storage.is_remote:
+                storage.delete_object(project.owner_id, project_id, safe_rel, strict=False)
             try:
                 created_file.unlink(missing_ok=True)
             except OSError:
@@ -391,6 +407,7 @@ class DomainService:
         payload: FileUploadRequest,
         settings: Settings,
         path_security: PathSecurityService,
+        storage: Optional["StorageService"] = None,
     ) -> FileUploadResponse:
         if len(payload.files) > settings.max_upload_files:
             raise AppException(
@@ -412,6 +429,7 @@ class DomainService:
 
         created_records: list[ProjectFile] = []
         created_paths: list[Path] = []
+        staged_uploads: list[tuple[str, bytes]] = []
         errors: list[str] = []
         skipped = 0
 
@@ -426,6 +444,7 @@ class DomainService:
                     settings.max_file_size_bytes,
                 )
                 created_paths.append(written_path)
+                staged_uploads.append((safe_rel, raw_bytes))
                 pf = DomainService._upsert_managed_file_record(
                     db, project_id, safe_rel, raw_bytes, path_security
                 )
@@ -436,9 +455,28 @@ class DomainService:
 
         if created_records:
             project.updated_at = datetime.now(timezone.utc)
+            uploaded_rels: list[str] = []
+            if storage is not None and storage.is_remote:
+                try:
+                    for safe_rel, raw_bytes in staged_uploads:
+                        storage.upload_bytes(project.owner_id, project_id, safe_rel, raw_bytes)
+                        uploaded_rels.append(safe_rel)
+                except Exception:
+                    db.rollback()
+                    for rel in uploaded_rels:
+                        storage.delete_object(project.owner_id, project_id, rel, strict=False)
+                    for written in created_paths:
+                        try:
+                            written.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
             try:
                 _commit_or_raise(db)
             except Exception:
+                if storage is not None and storage.is_remote:
+                    for rel in uploaded_rels:
+                        storage.delete_object(project.owner_id, project_id, rel, strict=False)
                 for written in created_paths:
                     try:
                         written.unlink(missing_ok=True)
@@ -455,6 +493,17 @@ class DomainService:
             files=[ProjectFileRead.model_validate(pf) for pf in created_records],
             errors=errors,
         )
+
+    @staticmethod
+    def get_project_file(db: Session, project_id: int, file_id: int) -> ProjectFile:
+        pf = db.get(ProjectFile, file_id)
+        if pf is None or pf.project_id != project_id or pf.status != "active":
+            raise AppException(
+                message=f"ProjectFile {file_id} not found for project {project_id}.",
+                code="NOT_FOUND",
+                status_code=404,
+            )
+        return pf
 
     @staticmethod
     def read_project_file_content(
@@ -504,6 +553,7 @@ class DomainService:
         payload: FileContentUpdateRequest,
         settings: Settings,
         path_security: PathSecurityService,
+        storage: Optional["StorageService"] = None,
     ) -> FileContentResponse:
         project = DomainService.get_project(db, project_id)
         pf = db.get(ProjectFile, file_id)
@@ -552,9 +602,32 @@ class DomainService:
         pf.indexed_at = now
         project.updated_at = now
 
+        if storage is not None and storage.is_remote:
+            try:
+                storage.upload_bytes(project.owner_id, project_id, pf.relative_path, new_bytes)
+            except Exception:
+                db.rollback()
+                try:
+                    path_security.safe_atomic_update_file(
+                        project_root,
+                        pf.relative_path,
+                        previous_bytes,
+                        settings.max_file_size_bytes,
+                    )
+                except Exception:
+                    pass
+                raise
+
         try:
             _commit_or_raise(db)
         except Exception:
+            if storage is not None and storage.is_remote:
+                try:
+                    storage.upload_bytes(
+                        project.owner_id, project_id, pf.relative_path, previous_bytes
+                    )
+                except Exception:
+                    pass
             # Compensating restore of previous bytes if database commit failed
             try:
                 path_security.safe_atomic_update_file(

@@ -66,13 +66,14 @@ async def login(
     token, expires_in = create_access_token(user, settings)
     csrf_token = secrets.token_urlsafe(24)
     is_prod = settings.app_env.lower() == "production"
+    cookie_samesite = "none" if is_prod else "lax"
 
     response.set_cookie(
         key=settings.auth_cookie_name,
         value=token,
         httponly=True,
         secure=is_prod,
-        samesite="lax",
+        samesite=cookie_samesite,
         max_age=expires_in if payload.remember_me else None,
         path="/",
     )
@@ -81,13 +82,15 @@ async def login(
         value=csrf_token,
         httponly=False,
         secure=is_prod,
-        samesite="lax",
+        samesite=cookie_samesite,
         max_age=expires_in if payload.remember_me else None,
         path="/",
     )
+    response.headers["X-CSRF-Token"] = csrf_token
     return AuthSessionResponse(
         user=UserRead.model_validate(user),
         expires_in=expires_in,
+        csrf_token=csrf_token,
     )
 
 
@@ -100,12 +103,45 @@ async def logout(
 ) -> None:
     """Invalidate active sessions for current user and clear auth cookies."""
     settings: Settings = request.app.state.settings
+    is_prod = settings.app_env.lower() == "production"
+    cookie_samesite = "none" if is_prod else "lax"
     AuthService.invalidate_user_sessions(db, current_user)
-    response.delete_cookie(key=settings.auth_cookie_name, path="/")
-    response.delete_cookie(key=settings.csrf_cookie_name, path="/")
+    response.delete_cookie(
+        key=settings.auth_cookie_name,
+        path="/",
+        secure=is_prod,
+        samesite=cookie_samesite,
+    )
+    response.delete_cookie(
+        key=settings.csrf_cookie_name,
+        path="/",
+        secure=is_prod,
+        samesite=cookie_samesite,
+    )
 
 
 @router.get("/me", response_model=UserRead)
-async def get_me(current_user: User = Depends(get_current_user)) -> UserRead:
-    """Return the currently authenticated user profile."""
+async def get_me(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+) -> UserRead:
+    """Return the currently authenticated user profile and synchronize CSRF header."""
+    settings: Settings = request.app.state.settings
+    csrf_token = request.cookies.get(settings.csrf_cookie_name)
+    if csrf_token:
+        response.headers["X-CSRF-Token"] = csrf_token
+    elif settings.auth_cookie_name in request.cookies:
+        is_prod = settings.app_env.lower() == "production"
+        cookie_samesite = "none" if is_prod else "lax"
+        csrf_token = secrets.token_urlsafe(24)
+        response.set_cookie(
+            key=settings.csrf_cookie_name,
+            value=csrf_token,
+            httponly=False,
+            secure=is_prod,
+            samesite=cookie_samesite,
+            path="/",
+        )
+        response.headers["X-CSRF-Token"] = csrf_token
     return UserRead.model_validate(current_user)

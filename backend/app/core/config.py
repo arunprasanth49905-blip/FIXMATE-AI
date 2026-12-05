@@ -68,6 +68,47 @@ class Settings(BaseSettings):
     auth_rate_limit_max_attempts: int = Field(default=10, ge=1, le=1000)
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
 
+    # Supabase Storage configuration (used when STORAGE_BACKEND=supabase)
+    storage_backend: str = Field(default="local")
+    supabase_url: str = Field(default="")
+    supabase_service_role_key: str = Field(default="", repr=False)
+    supabase_storage_bucket: str = Field(default="fixmate-workspaces")
+    supabase_storage_timeout_seconds: int = Field(default=15, ge=1, le=120)
+
+    @property
+    def is_postgres(self) -> bool:
+        url = (self.database_url or "").strip().lower()
+        return url.startswith(("postgresql://", "postgres://", "postgresql+psycopg://"))
+
+    @property
+    def is_sqlite(self) -> bool:
+        url = (self.database_url or "").strip().lower()
+        return url.startswith("sqlite:///")
+
+    @property
+    def resolved_database_url(self) -> str:
+        raw = (self.database_url or "").strip()
+        if not raw:
+            raise ValueError("DATABASE_URL must not be empty.")
+        lower = raw.lower()
+        if lower.startswith("postgres://"):
+            return "postgresql+psycopg://" + raw[len("postgres://") :]
+        if lower.startswith("postgresql://"):
+            return "postgresql+psycopg://" + raw[len("postgresql://") :]
+        if lower.startswith("postgresql+psycopg://"):
+            return raw
+        if lower.startswith("sqlite:///"):
+            raw_path = raw[len("sqlite:///") :]
+            if raw_path == ":memory:":
+                return "sqlite:///:memory:"
+            path = Path(raw_path)
+            if not path.is_absolute():
+                path = BACKEND_DIR / path
+            return f"sqlite:///{path.as_posix()}"
+        raise ValueError(
+            "Unsupported DATABASE_URL scheme. Expected 'sqlite:///...' or 'postgresql://...'."
+        )
+
     @property
     def resolved_jwt_secret(self) -> str:
         if self.jwt_secret_key and self.jwt_secret_key.strip():
@@ -129,7 +170,7 @@ class Settings(BaseSettings):
             if not path.is_absolute():
                 path = BACKEND_DIR / path
             return str(path)
-        return str(BACKEND_DIR / "fixmate.db")
+        raise ValueError("sqlite_path is only valid when DATABASE_URL uses SQLite.")
 
 
 @lru_cache

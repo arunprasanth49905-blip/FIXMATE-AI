@@ -28,6 +28,7 @@ class User(Base):
             "role",
             unique=True,
             sqlite_where=text("role = 'admin'"),
+            postgresql_where=text("role = 'admin'"),
         ),
     )
 

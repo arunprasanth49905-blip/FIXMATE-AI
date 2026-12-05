@@ -51,6 +51,7 @@ def upgrade() -> None:
             ["role"],
             unique=True,
             sqlite_where=sa.text("role = 'admin'"),
+            postgresql_where=sa.text("role = 'admin'"),
         )
 
     proj_cols = _existing_columns("projects")

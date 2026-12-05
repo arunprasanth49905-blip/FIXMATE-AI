@@ -16,6 +16,6 @@ class SystemMetadata(Base):
     updated_at: Mapped[str] = mapped_column(
         Text,
         nullable=False,
-        server_default=func.datetime("now"),
-        onupdate=func.datetime("now"),
+        server_default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
     )

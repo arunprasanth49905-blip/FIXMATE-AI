@@ -14,6 +14,7 @@ from app.core.logging import get_logger, setup_logging
 from app.db.session import create_db_engine, create_session_factory, init_db
 from app.services.gemini_service import GeminiService
 from app.services.path_security import PathSecurityService
+from app.services.storage_service import StorageService
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -25,15 +26,26 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             resolved_settings.gemini_api_key,
             resolved_settings.jwt_secret_key,
             resolved_settings.admin_password,
+            resolved_settings.supabase_service_role_key,
         )
         if s
     ]
     setup_logging(resolved_settings.log_level, secrets=secrets)
     logger = get_logger(__name__)
 
-    engine = create_db_engine(resolved_settings.sqlite_path, echo=resolved_settings.debug)
+    engine = create_db_engine(resolved_settings.resolved_database_url, echo=resolved_settings.debug)
     session_factory = create_session_factory(engine)
     path_security = PathSecurityService(resolved_settings)
+    storage_service = StorageService(resolved_settings)
+
+    is_prod = resolved_settings.app_env.lower() == "production"
+    if is_prod:
+        if not resolved_settings.cors_origins or any(
+            origin == "*" for origin in resolved_settings.cors_origins
+        ):
+            raise RuntimeError(
+                "CORS_ORIGINS must specify explicit origin(s) without '*' in production."
+            )
 
     @asynccontextmanager
     async def lifespan(_app_instance: FastAPI) -> AsyncIterator[None]:
@@ -56,9 +68,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
         description="FIXMATE AI — AI-Based Software Bug Detection and Autonomous Code Repair",
-        docs_url="/api/v1/docs",
-        redoc_url="/api/v1/redoc",
-        openapi_url="/api/v1/openapi.json",
+        docs_url=None if is_prod else "/api/v1/docs",
+        redoc_url=None if is_prod else "/api/v1/redoc",
+        openapi_url=None if is_prod else "/api/v1/openapi.json",
         lifespan=lifespan,
     )
 
@@ -68,6 +80,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     application.state.session_factory = session_factory
     application.state.gemini_service = GeminiService(resolved_settings)
     application.state.path_security = path_security
+    application.state.storage_service = storage_service
 
     application.add_middleware(
         CORSMiddleware,
@@ -75,6 +88,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
+        expose_headers=["X-CSRF-Token"],
     )
 
     register_exception_handlers(application)

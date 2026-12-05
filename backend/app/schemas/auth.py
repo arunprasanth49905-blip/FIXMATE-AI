@@ -54,6 +54,7 @@ class UserRead(BaseModel):
 class AuthSessionResponse(BaseModel):
     user: UserRead
     expires_in: int
+    csrf_token: Optional[str] = None
 
 
 class AdminUserRead(UserRead):

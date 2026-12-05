@@ -17,12 +17,13 @@ from app.services.auth_service import AuthService
 def run_reset_admin_password(settings: Optional[Settings] = None) -> int:
     """Prompt securely without echo and update the existing administrator password."""
     resolved = settings or get_settings()
-    sqlite_path = resolved.sqlite_path
-    if sqlite_path != ":memory:" and not Path(sqlite_path).exists():
-        print(f"Error: Database file not found at '{sqlite_path}'.", file=sys.stderr)
-        return 1
+    if resolved.is_sqlite:
+        sqlite_path = resolved.sqlite_path
+        if sqlite_path != ":memory:" and not Path(sqlite_path).exists():
+            print(f"Error: Database file not found at '{sqlite_path}'.", file=sys.stderr)
+            return 1
 
-    engine = create_db_engine(sqlite_path)
+    engine = create_db_engine(resolved.resolved_database_url)
     session_factory = create_session_factory(engine)
     try:
         with session_factory() as db:

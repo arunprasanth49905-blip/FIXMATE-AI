@@ -21,6 +21,11 @@ def upgrade() -> None:
     existing_tables = set(sa.inspect(bind).get_table_names())
 
     if "system_metadata" not in existing_tables:
+        ts_default = (
+            sa.text("(datetime('now'))")
+            if bind.dialect.name == "sqlite"
+            else sa.text("CURRENT_TIMESTAMP")
+        )
         op.create_table(
             "system_metadata",
             sa.Column("key", sa.String(length=128), nullable=False),
@@ -28,7 +33,7 @@ def upgrade() -> None:
             sa.Column(
                 "updated_at",
                 sa.Text(),
-                server_default=sa.text("(datetime('now'))"),
+                server_default=ts_default,
                 nullable=False,
             ),
             sa.PrimaryKeyConstraint("key", name=op.f("pk_system_metadata")),

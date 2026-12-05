@@ -22,7 +22,7 @@ def _get_database_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
         return configured
-    return build_sqlite_url(get_settings().sqlite_path)
+    return get_settings().resolved_database_url
 
 
 def run_migrations_offline() -> None:

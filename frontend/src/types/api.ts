@@ -35,6 +35,7 @@ export interface LoginRequest {
 export interface AuthSessionResponse {
   user: UserRead;
   expires_in: number;
+  csrf_token?: string | null;
 }
 
 export interface AdminUserRead extends UserRead {

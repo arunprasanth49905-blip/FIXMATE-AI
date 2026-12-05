@@ -65,17 +65,19 @@ cd backend
 
 ## Production Deployment (Render + Vercel)
 
-### Backend on Render (`render.yaml`)
-1. Connect this repository in the Render Dashboard (Blueprint or Web Service with Root Directory `backend`).
-2. Render builds with `pip install -r requirements.txt` and starts with `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
-3. Health check endpoint: `/api/v1/health`.
-4. Set required environment variables in Render (`JWT_SECRET_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS=["https://<your-vercel-app>.vercel.app"]`, `DATABASE_URL`). See [DEPLOYMENT_ENVIRONMENT_VARIABLES.md](DEPLOYMENT_ENVIRONMENT_VARIABLES.md).
-5. Note: This repository preparation does not deploy the application or provision paid persistent storage.
+### Backend on Render (`render.yaml` + Supabase Free)
+1. Create a free Supabase project (PostgreSQL database + private Storage bucket `fixmate-workspaces`).
+2. Connect this repository in the Render Dashboard (Blueprint or Web Service with Root Directory `backend`).
+3. Render builds with `pip install -r requirements.txt` and starts with `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+4. Health check endpoint: `/api/v1/health`.
+5. Set required environment variables in Render (`DATABASE_URL` for Supabase PostgreSQL, `STORAGE_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS=["https://<your-vercel-app>.vercel.app"]`). See [DEPLOYMENT_ENVIRONMENT_VARIABLES.md](DEPLOYMENT_ENVIRONMENT_VARIABLES.md).
+6. **Authentication & Same-Origin Proxy:** Current authentication supports email/password login (Google OAuth is not implemented). Vercel's `api/proxy.js` proxies `/api/v1/*` to `RENDER_API_URL` so `HttpOnly` access cookies and CSRF tokens stay first-party on the Vercel origin.
+7. Note: This repository preparation does not deploy the application, create Supabase/Render/Vercel projects, or provision paid resources.
 
 ### Frontend on Vercel (`vercel.json`)
-1. Import this repository in Vercel (uses `cd frontend && npm ci`, `cd frontend && npm run build`, output `frontend/dist`, and SPA rewrite to `/index.html`).
-2. Set `VITE_API_BASE_URL=https://<your-render-service>.onrender.com/api/v1` in Vercel Environment Variables.
-3. Never place `GEMINI_API_KEY` or backend secrets in `VITE_*` variables.
+1. Import this repository in Vercel with Root Directory `.` (uses root `vercel.json`: `cd frontend && npm ci`, `cd frontend && npm run build`, output `frontend/dist`, `/api/v1/*` proxy rewrite to `api/proxy.js`, and SPA rewrite to `/index.html`).
+2. Set `RENDER_API_URL=https://<your-render-service>.onrender.com` in Vercel Environment Variables (server-side proxy target). Leave `VITE_API_BASE_URL` unset so the frontend uses `/api/v1`.
+3. Never place `GEMINI_API_KEY`, `JWT_SECRET_KEY`, `DATABASE_URL`, or `SUPABASE_SERVICE_ROLE_KEY` in `VITE_*` variables.
 
 ## Testing Instructions
 ```powershell

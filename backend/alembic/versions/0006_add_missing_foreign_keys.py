@@ -103,11 +103,13 @@ def upgrade() -> None:
     _check_orphans("repairs", "project_file_id", "project_files", "id")
     _check_orphans("repairs", "analysis_id", "code_analyses", "id")
 
+    recreate_mode = "always" if bind.dialect.name == "sqlite" else "auto"
+
     # 1. Add missing FK on projects.owner_id -> users.id (ON DELETE CASCADE)
     proj_fks = inspector.get_foreign_keys("projects")
     fk_name, cols, ref_table, ref_cols, ondelete = _PROJECTS_FK
     if _find_matching_fk_name(proj_fks, cols, ref_table, ref_cols) is None:
-        with op.batch_alter_table("projects", recreate="always") as batch_op:
+        with op.batch_alter_table("projects", recreate=recreate_mode) as batch_op:
             batch_op.create_foreign_key(
                 fk_name,
                 ref_table,
@@ -126,7 +128,7 @@ def upgrade() -> None:
         if _find_matching_fk_name(rep_fks, spec[1], spec[2], spec[3]) is None
     ]
     if missing_repair_fks:
-        with op.batch_alter_table("repairs", recreate="always") as batch_op:
+        with op.batch_alter_table("repairs", recreate=recreate_mode) as batch_op:
             for r_fk_name, r_cols, r_ref_table, r_ref_cols, r_ondelete in missing_repair_fks:
                 batch_op.create_foreign_key(
                     r_fk_name,
@@ -148,6 +150,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    recreate_mode = "always" if bind.dialect.name == "sqlite" else "auto"
 
     rep_fks = sa.inspect(bind).get_foreign_keys("repairs")
     to_drop_repairs: list[str] = []
@@ -157,7 +160,7 @@ def downgrade() -> None:
             to_drop_repairs.append(existing_name)
 
     if to_drop_repairs:
-        with op.batch_alter_table("repairs", recreate="always") as batch_op:
+        with op.batch_alter_table("repairs", recreate=recreate_mode) as batch_op:
             for fk_name in to_drop_repairs:
                 batch_op.drop_constraint(fk_name, type_="foreignkey")
         _ensure_index("repairs", "ix_repairs_bug_finding_id", ["bug_finding_id"])
@@ -173,7 +176,7 @@ def downgrade() -> None:
         proj_fks, _PROJECTS_FK[1], _PROJECTS_FK[2], _PROJECTS_FK[3]
     )
     if existing_proj_fk:
-        with op.batch_alter_table("projects", recreate="always") as batch_op:
+        with op.batch_alter_table("projects", recreate=recreate_mode) as batch_op:
             batch_op.drop_constraint(existing_proj_fk, type_="foreignkey")
         _ensure_index("projects", "ix_projects_status", ["status"])
         _ensure_index("projects", "ix_projects_owner_id", ["owner_id"])

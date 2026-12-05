@@ -33,7 +33,17 @@ import type {
   UserRead,
 } from '../types/api';
 
-const DEFAULT_API_BASE_URL = 'http://localhost:8001/api/v1';
+const DEFAULT_DEV_API_BASE_URL = 'http://localhost:8001/api/v1';
+
+let inMemoryCsrfToken = '';
+
+export function setInMemoryCsrfToken(token: string): void {
+  inMemoryCsrfToken = token.trim();
+}
+
+export function clearInMemoryCsrfToken(): void {
+  inMemoryCsrfToken = '';
+}
 
 export class ApiClientError extends Error {
   public readonly status: number | null;
@@ -50,9 +60,20 @@ export class ApiClientError extends Error {
 export function getApiBaseUrl(): string {
   const configured = import.meta.env.VITE_API_BASE_URL;
   if (typeof configured === 'string' && configured.trim().length > 0) {
-    return configured.trim().replace(/\/+$/, '');
+    const trimmed = configured.trim().replace(/\/+$/, '');
+    if (import.meta.env.PROD && /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(trimmed)) {
+      throw new ApiClientError(
+        'Production VITE_API_BASE_URL must not target localhost.',
+        null,
+        'CONFIGURATION_ERROR'
+      );
+    }
+    return trimmed;
   }
-  return DEFAULT_API_BASE_URL;
+  if (import.meta.env.PROD) {
+    return '/api/v1';
+  }
+  return DEFAULT_DEV_API_BASE_URL;
 }
 
 function getCsrfCookie(): string {
@@ -68,7 +89,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBaseUrl()}${path}`;
   let response: Response;
   const method = (init?.method ?? 'GET').toUpperCase();
-  const csrf = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? getCsrfCookie() : '';
+  const csrf = !['GET', 'HEAD', 'OPTIONS'].includes(method)
+    ? inMemoryCsrfToken || getCsrfCookie()
+    : '';
 
   try {
     response = await fetch(url, {
@@ -83,10 +106,21 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     });
   } catch {
     throw new ApiClientError(
-      'Unable to reach the FIXMATE AI backend server. Ensure FastAPI is running on port 8001.',
+      import.meta.env.PROD
+        ? 'Unable to reach the FIXMATE AI backend server. It may be waking up or temporarily unavailable.'
+        : 'Unable to reach the FIXMATE AI backend server. Ensure FastAPI is running on port 8001.',
       null,
       'NETWORK_UNREACHABLE'
     );
+  }
+
+  const headerCsrf = response.headers?.get?.('X-CSRF-Token');
+  if (headerCsrf) {
+    inMemoryCsrfToken = headerCsrf.trim();
+  }
+
+  if (response.status === 401) {
+    clearInMemoryCsrfToken();
   }
 
   if (response.status === 204) {
@@ -263,13 +297,23 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  login: (payload: LoginRequest): Promise<AuthSessionResponse> =>
-    requestJson<AuthSessionResponse>('/auth/login', {
+  login: async (payload: LoginRequest): Promise<AuthSessionResponse> => {
+    const session = await requestJson<AuthSessionResponse>('/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
-  logout: (): Promise<void> =>
-    requestJson<void>('/auth/logout', { method: 'POST' }),
+    });
+    if (session.csrf_token) {
+      setInMemoryCsrfToken(session.csrf_token);
+    }
+    return session;
+  },
+  logout: async (): Promise<void> => {
+    try {
+      await requestJson<void>('/auth/logout', { method: 'POST' });
+    } finally {
+      clearInMemoryCsrfToken();
+    }
+  },
   getMe: (): Promise<UserRead> => requestJson<UserRead>('/auth/me'),
   getUserDashboard: (): Promise<UserDashboardResponse> =>
     requestJson<UserDashboardResponse>('/users/me/dashboard'),
