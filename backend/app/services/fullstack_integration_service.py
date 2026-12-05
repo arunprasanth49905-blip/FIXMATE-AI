@@ -271,6 +271,11 @@ def _extract_backend_routes(
 
     # Map imported symbols across Python files for Django urlpatterns -> views
     py_by_mod = {idx.module_name: idx for idx in indices if idx.language == "Python"}
+    py_by_suffix: dict[str, ModuleIndex] = {}
+    for mod_name, mod_idx in py_by_mod.items():
+        parts = mod_name.split(".")
+        for i in range(len(parts)):
+            py_by_suffix.setdefault(".".join(parts[i:]), mod_idx)
 
     for idx in indices:
         if idx.language != "Python" or idx.parsed_tree is None:
@@ -284,14 +289,7 @@ def _extract_backend_routes(
         # Imported view lookup for Django urls.py
         imported_views: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
         for imp in idx.imports:
-            target = py_by_mod.get(imp.module_spec)
-            if target is None:
-                # try matching suffix for relative imports
-                mod_tail = imp.module_spec.lstrip(".")
-                for cand in py_by_mod.values():
-                    if cand.module_name == mod_tail or cand.module_name.endswith("." + mod_tail):
-                        target = cand
-                        break
+            target = py_by_mod.get(imp.module_spec) or py_by_suffix.get(imp.module_spec.lstrip("."))
             if target is not None:
                 for orig, alias in imp.imported_names:
                     fn = view_fn_map.get((target.file_id, orig))
