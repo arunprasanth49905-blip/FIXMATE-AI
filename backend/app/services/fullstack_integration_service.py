@@ -246,7 +246,7 @@ def _extract_backend_routes(
                 if "OAuth2PasswordBearer" in dump or "HTTPBearer" in dump or "HTTPException" in dump and "401" in dump:
                     auth_dep_names.add(stmt.name)
                     auth_scheme_by_dep[stmt.name] = "bearer"
-                elif "Cookie(" in dump or "session" in stmt.name.lower():
+                elif "id='Cookie'" in dump or "attr='Cookie'" in dump or "session" in stmt.name.lower():
                     if "current_user" in stmt.name.lower() or "auth" in stmt.name.lower():
                         auth_dep_names.add(stmt.name)
                         auth_scheme_by_dep[stmt.name] = "cookie"
@@ -261,13 +261,14 @@ def _extract_backend_routes(
                         for kw in stmt.value.keywords:
                             if kw.arg in ("prefix", "url_prefix") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                                 router_prefixes[(idx.file_id, tname)] = kw.value.value
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr in ("include_router", "register_blueprint") and node.args and isinstance(node.args[0], ast.Name):
-                    rname = node.args[0].id
-                    for kw in node.keywords:
-                        if kw.arg in ("prefix", "url_prefix") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                            included_prefixes[(idx.file_id, rname)] = kw.value.value
+        if "include_router" in idx.source_code or "register_blueprint" in idx.source_code:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr in ("include_router", "register_blueprint") and node.args and isinstance(node.args[0], ast.Name):
+                        rname = node.args[0].id
+                        for kw in node.keywords:
+                            if kw.arg in ("prefix", "url_prefix") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                included_prefixes[(idx.file_id, rname)] = kw.value.value
 
     # Map imported symbols across Python files for Django urlpatterns -> views
     py_by_mod = {idx.module_name: idx for idx in indices if idx.language == "Python"}
@@ -276,6 +277,34 @@ def _extract_backend_routes(
         parts = mod_name.split(".")
         for i in range(len(parts)):
             py_by_suffix.setdefault(".".join(parts[i:]), mod_idx)
+
+    # Collect Django include(...) prefix mounts across Python urls modules
+    django_include_prefixes: dict[int, str] = {}
+    for idx in indices:
+        if idx.language != "Python" or idx.parsed_tree is None or "django" not in idx.source_code:
+            continue
+        for node in ast.walk(idx.parsed_tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("path", "re_path")
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and isinstance(node.args[1], ast.Call)
+                and isinstance(node.args[1].func, ast.Name)
+                and node.args[1].func.id == "include"
+                and node.args[1].args
+                and isinstance(node.args[1].args[0], ast.Constant)
+                and isinstance(node.args[1].args[0].value, str)
+            ):
+                inc_mod = node.args[1].args[0].value
+                target_idx = py_by_mod.get(inc_mod) or py_by_suffix.get(inc_mod.lstrip("."))
+                if target_idx is not None:
+                    inc_prefix = "/" + node.args[0].value.lstrip("/")
+                    inc_prefix = re.sub(r"\(\?P<([A-Za-z_]\w*)>[^)]+\)", "{param}", inc_prefix)
+                    inc_prefix = inc_prefix.lstrip("^").rstrip("$")
+                    django_include_prefixes[target_idx.file_id] = inc_prefix
 
     for idx in indices:
         if idx.language != "Python" or idx.parsed_tree is None:
@@ -296,12 +325,19 @@ def _extract_backend_routes(
                     if fn is not None:
                         imported_views[alias] = fn
 
-        # Django path(...) in urlpatterns
+        # Django path(...) / re_path(...) in urlpatterns
         if is_django:
+            django_prefix = django_include_prefixes.get(idx.file_id, "")
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "path" and len(node.args) >= 2:
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("path", "re_path") and len(node.args) >= 2:
                     if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) and isinstance(node.args[1], ast.Name):
-                        raw_p = "/" + node.args[0].value.lstrip("/")
+                        raw_seg = node.args[0].value
+                        if node.func.id == "re_path":
+                            raw_seg = re.sub(r"\(\?P<([A-Za-z_]\w*)>[^)]+\)", "{param}", raw_seg)
+                            raw_seg = raw_seg.lstrip("^").rstrip("$")
+                        raw_p = "/" + raw_seg.lstrip("/")
+                        if django_prefix:
+                            raw_p = _join_prefix(django_prefix, raw_p)
                         norm_p = _normalize_route_path(raw_p)
                         if not norm_p:
                             continue
@@ -690,7 +726,26 @@ def _extract_frontend_info(
                     if re.fullmatch(r"[A-Za-z_$][\w$]*", k_clean):
                         q_params.add(k_clean)
 
-            window = "\n".join(src.splitlines()[max(0, lineno - 1) : min(len(src.splitlines()), lineno + 10)])
+            src_lines = src.splitlines()
+            cur_line = src_lines[lineno - 1] if 0 <= lineno - 1 < len(src_lines) else ""
+            tail_lines = src_lines[lineno : min(len(src_lines), lineno + 10)]
+            bounded_tail: list[str] = []
+            for tl in tail_lines:
+                if re.search(r"\b(?:fetch|axios|api|apiClient|client)\s*(?:\(|\.)", tl):
+                    break
+                bounded_tail.append(tl)
+            window = "\n".join([cur_line, *bounded_tail])
+
+            auth_hdr: Optional[str] = None
+            m_auth = re.search(r"['\"]?Authorization['\"]?\s*:\s*([^,\n}]+)", arg2 + "\n" + window)
+            if m_auth:
+                auth_hdr = m_auth.group(1).strip()
+
+            cred_mode: Optional[str] = None
+            m_cred = re.search(r"withCredentials\s*:\s*(true|false)\b", arg2)
+            if m_cred:
+                cred_mode = "include" if m_cred.group(1) == "true" else "omit"
+
             accessed_props = set()
             non_opt_props = set()
             for m_acc in re.finditer(
@@ -712,6 +767,8 @@ def _extract_frontend_info(
                     has_body=bool(body_fields),
                     body_fields=body_fields,
                     query_params=q_params,
+                    auth_header=auth_hdr,
+                    credentials_mode=cred_mode,
                     response_type=resp_type,
                     accessed_props=accessed_props,
                     non_optional_props=non_opt_props,
@@ -1555,23 +1612,6 @@ def analyze_fullstack_integration(
                                 suggested_resolution="Format header as `` `Bearer ${token}` ``.",
                             ),
                         )
-                elif rt.auth_scheme == "cookie" and call.credentials_mode == "omit":
-                    _emit(
-                        call.file_id,
-                        DetectedFinding(
-                            rule_id="AUTH003",
-                            title="Cookie-authenticated route called with credentials: 'omit'",
-                            description=f"Backend '{rt.norm_path}' relies on cookie auth, but frontend explicitly omits credentials.",
-                            severity="high",
-                            category="auth-integration",
-                            line_start=call.line,
-                            line_end=call.line,
-                            column_number=1,
-                            confidence=0.92,
-                            detection_source="Static Analysis",
-                            suggested_resolution="Set `credentials: 'include'` (or `'same-origin'`).",
-                        ),
-                    )
         elif call.is_refresh and not matched_path:
             _emit(
                 call.file_id,

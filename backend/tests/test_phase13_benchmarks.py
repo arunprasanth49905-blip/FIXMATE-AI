@@ -121,14 +121,14 @@ def run_phase13_benchmark() -> dict[str, Any]:
         2: "from django.urls import path\nfrom views import show\nurlpatterns = [path('u/<int:uid>/', show)]\n",
     }
     g_pos, _ = graph_svc.analyze_dependencies(pfs, cf_pos, is_full_project=True)
-    _score("Cross-File", ["DJANGO005"], [f.rule_id for f in g_pos.get(2, []) if f.rule_id == "DJANGO005"])
+    _score("Cross-File", ["DJANGO006"], [f.rule_id for f in g_pos.get(2, []) if f.rule_id == "DJANGO006"])
 
     cf_neg = {
         1: "from django.http import HttpResponse\ndef show(request, uid: int): return HttpResponse(str(uid))\n",
         2: cf_pos[2],
     }
     g_neg, _ = graph_svc.analyze_dependencies(pfs, cf_neg, is_full_project=True)
-    _score("Cross-File", [], [f.rule_id for f in g_neg.get(2, []) if f.rule_id == "DJANGO005"])
+    _score("Cross-File", [], [f.rule_id for f in g_neg.get(2, []) if f.rule_id == "DJANGO006"])
 
     latency_ms = round((time.perf_counter() - t_start) * 1000, 2)
     return {

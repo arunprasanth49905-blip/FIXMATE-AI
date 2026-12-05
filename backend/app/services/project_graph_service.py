@@ -260,6 +260,7 @@ class ProjectGraphService:
         indices_by_id: dict[int, ModuleIndex],
         active_by_path: dict[str, int],
         findings: list[DetectedFinding],
+        active_top_roots: Optional[set[str]] = None,
     ) -> None:
         if mod_idx.parsed_tree is None:
             return
@@ -278,7 +279,7 @@ class ProjectGraphService:
         for imp in mod_idx.imports:
             if imp.is_module_import:
                 tid, _, _ = self._indexer.resolve_python_target(
-                    mod_idx.relative_path, 0, imp.module_spec, None, active_by_path
+                    mod_idx.relative_path, 0, imp.module_spec, None, active_by_path, active_top_roots
                 )
                 if tid is not None and tid in indices_by_id:
                     bound = imp.imported_names[0][1]
@@ -291,6 +292,7 @@ class ProjectGraphService:
                         imp.module_spec,
                         orig_name,
                         active_by_path,
+                        active_top_roots,
                     )
                     if tid is not None and tid in indices_by_id:
                         target_mod = indices_by_id[tid]
@@ -544,7 +546,7 @@ class ProjectGraphService:
                 if up not in accepted:
                     findings.append(
                         DetectedFinding(
-                            rule_id="DJANGO005",
+                            rule_id="DJANGO006",
                             title=f"Django URL parameter '{up}' not accepted by view '{view_arg.id}()'",
                             description=f"URL pattern '{route_arg.value}' captures '{up}', but '{view_arg.id}()' does not accept '{up}' or **kwargs.",
                             severity="high",
@@ -656,6 +658,7 @@ class ProjectGraphService:
         active_by_path: dict[str, int] = {
             pf.relative_path.replace("\\", "/"): pf.id for pf in all_active_files
         }
+        active_top_roots = self._indexer.build_python_top_roots(active_by_path)
         pf_by_id: dict[int, ProjectFile] = {pf.id: pf for pf in all_active_files}
         tsconfig = parse_tsconfig_json(tsconfig_text) if tsconfig_text else None
 
@@ -692,7 +695,7 @@ class ProjectGraphService:
                 if mod_idx.language == "Python":
                     if imp.is_module_import:
                         tid, expected, is_local = self._indexer.resolve_python_target(
-                            mod_idx.relative_path, 0, imp.module_spec, None, active_by_path
+                            mod_idx.relative_path, 0, imp.module_spec, None, active_by_path, active_top_roots
                         )
                         if is_local and tid is None and emit_for_this_file and not imp.is_conditional:
                             findings_by_file[pf.id].append(
@@ -722,7 +725,7 @@ class ProjectGraphService:
                     if imp.level >= 1 and not imp.module_spec:
                         for orig_name, _ in imp.imported_names:
                             tid, expected, _ = self._indexer.resolve_python_target(
-                                mod_idx.relative_path, imp.level, "", orig_name, active_by_path
+                                mod_idx.relative_path, imp.level, "", orig_name, active_by_path, active_top_roots
                             )
                             if tid is None:
                                 if emit_for_this_file and not imp.is_conditional:
@@ -750,7 +753,7 @@ class ProjectGraphService:
 
                     # Case B: `from pkg.mod import x, y` or `from .mod import x, y`
                     tid, expected, is_local = self._indexer.resolve_python_target(
-                        mod_idx.relative_path, imp.level, imp.module_spec, None, active_by_path
+                        mod_idx.relative_path, imp.level, imp.module_spec, None, active_by_path, active_top_roots
                     )
                     if not is_local:
                         continue
@@ -951,7 +954,7 @@ class ProjectGraphService:
                 continue
             if mod_idx.language == "Python":
                 self._check_python_calls(
-                    mod_idx, indices_by_id, active_by_path, findings_by_file[pf.id]
+                    mod_idx, indices_by_id, active_by_path, findings_by_file[pf.id], active_top_roots
                 )
             elif mod_idx.language in ("JavaScript", "TypeScript"):
                 self._check_js_ts_calls(

@@ -6,7 +6,7 @@ import re
 from typing import Optional
 
 from app.services.analysis_types import DetectedFinding
-from app.services.runtime_analysis_service import _strip_js_comments_and_strings
+from app.services.runtime_analysis_service import _strip_js_comments_and_strings, iter_js_function_blocks
 from app.services.symbol_index_service import ModuleIndex
 
 _MAX_CALL_DEPTH = 4
@@ -177,8 +177,9 @@ def _analyze_python_interprocedural(
                 # Ambiguous suffix across multiple modules -> None (conservative!)
                 py_by_suffix[suf] = None
 
-    # Build local summaries & Pydantic Optional model fields
+    # Build local summaries, class method summaries & Pydantic Optional model fields
     summaries_by_key: dict[tuple[int, str], _PyFnSummary] = {}
+    class_method_summaries: dict[tuple[int, str, str], _PyFnSummary] = {}
     pydantic_opt_fields: dict[tuple[int, str], set[str]] = {}
     reexports: dict[tuple[int, str], tuple[int, str]] = {}
 
@@ -189,6 +190,15 @@ def _analyze_python_interprocedural(
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 summaries_by_key[(idx.file_id, stmt.name)] = _build_py_summary(idx.file_id, stmt)
             elif isinstance(stmt, ast.ClassDef):
+                for m in stmt.body:
+                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name != "__init__":
+                        msum = _build_py_summary(idx.file_id, m)
+                        # Drop leading `self`/`cls` index shift: keep param_deref_unguarded aligned with positional args at call site (self is implicit)
+                        if m.args.args and m.args.args[0].arg in ("self", "cls"):
+                            msum.param_names = msum.param_names[1:]
+                            msum.param_deref_unguarded = {pi - 1 for pi in msum.param_deref_unguarded if pi > 0}
+                            msum.sink_params = {pi - 1 for pi in msum.sink_params if pi > 0}
+                        class_method_summaries[(idx.file_id, stmt.name, m.name)] = msum
                 is_pyd = any(
                     (isinstance(b, ast.Name) and b.id in ("BaseModel", "BaseSettings"))
                     or (isinstance(b, ast.Attribute) and b.attr in ("BaseModel", "BaseSettings"))
@@ -231,13 +241,16 @@ def _analyze_python_interprocedural(
         if key in summaries_by_key:
             return summaries_by_key[key]
         ext = imported_maps.get(file_id, {}).get(name)
-        if ext is not None:
+        seen_ext: set[tuple[int, str]] = set()
+        hops = 0
+        while ext is not None and hops < _MAX_CALL_DEPTH:
             if ext in summaries_by_key:
                 return summaries_by_key[ext]
-            if ext in reexports:
-                rex = reexports[ext]
-                if rex in summaries_by_key:
-                    return summaries_by_key[rex]
+            if ext in seen_ext:
+                break
+            seen_ext.add(ext)
+            ext = reexports.get(ext)
+            hops += 1
         return None
 
     # Transitive propagation of may_return_none bounded by _MAX_CALL_DEPTH
@@ -274,7 +287,18 @@ def _analyze_python_interprocedural(
                 opt_models_in_file[imp_alias] = pydantic_opt_fields[(tfid, orig)]
 
         for fn in [s for s in idx.parsed_tree.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]:
-            # Map parameter annotations to Pydantic models in this handler
+            # Map parameter annotations to Pydantic models and local class instances
+            local_instances: dict[str, tuple[int, str]] = {}
+            for st_i in ast.walk(fn):
+                if isinstance(st_i, ast.Assign) and len(st_i.targets) == 1 and isinstance(st_i.targets[0], ast.Name):
+                    if isinstance(st_i.value, ast.Call) and isinstance(st_i.value.func, ast.Name):
+                        cls_n = st_i.value.func.id
+                        if any(k[0] == idx.file_id and k[1] == cls_n for k in class_method_summaries):
+                            local_instances[st_i.targets[0].id] = (idx.file_id, cls_n)
+                        elif cls_n in imported_maps.get(idx.file_id, {}):
+                            tfid, torig = imported_maps[idx.file_id][cls_n]
+                            if any(k[0] == tfid and k[1] == torig for k in class_method_summaries):
+                                local_instances[st_i.targets[0].id] = (tfid, torig)
             param_models: dict[str, set[str]] = {}
             for a in fn.args.posonlyargs + fn.args.args:
                 if isinstance(a.annotation, ast.Name) and a.annotation.id in opt_models_in_file:
@@ -302,15 +326,27 @@ def _analyze_python_interprocedural(
                 # Track variable assignments from summarized callees
                 if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
                     vname = sub.targets[0].id
+                    cs = None
+                    call_label = ""
                     if isinstance(sub.value, ast.Call) and isinstance(sub.value.func, ast.Name):
                         cs = _resolve_fn(idx.file_id, sub.value.func.id)
-                        if cs is not None:
-                            if cs.is_async:
-                                coro_vars[vname] = sub.value.func.id
-                            elif cs.may_return_none:
-                                nullable_vars[vname] = sub.value.func.id
-                            if cs.returns_resource and cs.file_id == idx.file_id and sub.lineno not in with_lines and vname not in closed_vars:
-                                unmanaged_res[vname] = (sub.lineno, sub.value.func.id)
+                        call_label = sub.value.func.id
+                    elif (
+                        isinstance(sub.value, ast.Call)
+                        and isinstance(sub.value.func, ast.Attribute)
+                        and isinstance(sub.value.func.value, ast.Name)
+                        and sub.value.func.value.id in local_instances
+                    ):
+                        cfid, ccls = local_instances[sub.value.func.value.id]
+                        cs = class_method_summaries.get((cfid, ccls, sub.value.func.attr))
+                        call_label = f"{ccls}.{sub.value.func.attr}"
+                    if cs is not None:
+                        if cs.is_async:
+                            coro_vars[vname] = call_label
+                        elif cs.may_return_none:
+                            nullable_vars[vname] = call_label
+                        if cs.returns_resource and cs.file_id == idx.file_id and sub.lineno not in with_lines and vname not in closed_vars:
+                            unmanaged_res[vname] = (sub.lineno, call_label)
 
                 # DF001: Indirect dereference of nullable variable assigned from function summary
                 if isinstance(sub, (ast.Attribute, ast.Subscript)) and isinstance(sub.value, ast.Name):
@@ -445,24 +481,8 @@ def _analyze_jsts_interprocedural(
         masked = _strip_js_comments_and_strings(idx.source_code)
         masked_by_id[idx.file_id] = masked
 
-        for m in fn_re.finditer(masked):
-            name = m.group("name")
-            is_async = bool(m.group("async"))
-            ret_ann = (m.group("ret") or "").strip()
-            raw_params = [p.split(":")[0].split("=")[0].strip() for p in m.group("params").split(",") if p.strip()]
-            start_pos = m.end() - 1
-            depth = 0
-            end_pos = start_pos
-            for pos in range(start_pos, min(len(masked), start_pos + 6000)):
-                if masked[pos] == "{":
-                    depth += 1
-                elif masked[pos] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end_pos = pos + 1
-                        break
-            body = masked[start_pos + 1 : max(start_pos + 1, end_pos - 1)]
-            fn_line = masked[: m.start()].count("\n") + 1
+        for name, is_async, params_s, ret_ann, body, fn_line in iter_js_function_blocks(masked):
+            raw_params = [p.split(":")[0].split("=")[0].strip() for p in params_s.split(",") if p.strip()]
             may_null = bool(re.search(r"\breturn\s+(?:null|undefined)\s*;", body)) or ("| null" in ret_ann or "| undefined" in ret_ann)
             deref_params: set[int] = set()
             for pi, pname in enumerate(raw_params):

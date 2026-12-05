@@ -123,6 +123,14 @@ def _stmt_terminates(stmt: ast.stmt) -> bool:
         return bool(stmt.body and _block_terminates(stmt.body) and _block_terminates(stmt.orelse))
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
         return bool(stmt.body and _block_terminates(stmt.body))
+    if isinstance(stmt, ast.Match):
+        has_irrefutable = any(
+            c.guard is None
+            and isinstance(c.pattern, ast.MatchAs)
+            and c.pattern.pattern is None
+            for c in stmt.cases
+        )
+        return bool(has_irrefutable and stmt.cases and all(_block_terminates(c.body) for c in stmt.cases))
     if isinstance(stmt, ast.Try):
         if stmt.finalbody and _block_terminates(stmt.finalbody):
             return True
@@ -336,6 +344,8 @@ def _analyze_python_function_flow(
                         cbool[vn] = False
                     elif isinstance(stmt.value, ast.Constant) and stmt.value.value is None:
                         cbool[vn] = None
+                    elif isinstance(stmt.value, ast.Name) and stmt.value.id in cbool:
+                        cbool[vn] = cbool[stmt.value.id]
                     else:
                         cbool.pop(vn, None)
             elif isinstance(stmt, ast.AnnAssign):
@@ -490,6 +500,46 @@ def _analyze_python_function_flow(
                                     )
                                 )
                                 break
+                cbool.clear()
+            elif isinstance(stmt, ast.Match):
+                for uname, uline, ucol in _names_used_in_expr(stmt.subject):
+                    if uname in all_local_assigned and uname not in cur and uname not in reported_uninit:
+                        reported_uninit.add(uname)
+                        findings.append(
+                            _finding(
+                                "PY017",
+                                f"Variable '{uname}' may be used before assignment",
+                                f"'{uname}' is read on line {uline} without guaranteed assignment on all prior paths.",
+                                "high",
+                                "runtime-flow",
+                                uline,
+                                0.9,
+                                f"Initialize '{uname}' before match/case.",
+                                column=ucol,
+                            )
+                        )
+                case_defs: list[set[str]] = []
+                all_cases_term = True
+                for mc in stmt.cases:
+                    mc_start = set(cur)
+                    for pat in ast.walk(mc.pattern):
+                        if isinstance(pat, ast.MatchAs) and pat.name:
+                            mc_start.add(pat.name)
+                        elif isinstance(pat, ast.MatchStar) and pat.name:
+                            mc_start.add(pat.name)
+                    cd, ct = _walk_block(mc.body, mc_start, {})
+                    if not ct:
+                        all_cases_term = False
+                        case_defs.append(cd)
+                has_irrefutable = any(
+                    c.guard is None and isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None
+                    for c in stmt.cases
+                )
+                if has_irrefutable:
+                    if all_cases_term and stmt.cases:
+                        terminated = True
+                    elif case_defs:
+                        cur = cur | set.intersection(*case_defs)
                 cbool.clear()
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 w_start = set(cur)
@@ -711,10 +761,10 @@ def _analyze_python_resources_and_async(
                             )
                         )
 
-            # ASYNC004: Check-then-act across await on attribute state
+            # ASYNC004: Check-then-act across await on attribute state (including inside try/with)
             read_before_await: set[str] = set()
             seen_await = False
-            for stmt in node.body:
+            for stmt in ast.walk(node):
                 if isinstance(stmt, ast.If):
                     for s in ast.walk(stmt.test):
                         if isinstance(s, ast.Attribute) and isinstance(s.value, ast.Name):
@@ -860,6 +910,50 @@ def analyze_python_runtime(idx: ModuleIndex) -> list[DetectedFinding]:
     return findings
 
 
+_JS_NON_METHOD_KEYWORDS = frozenset({"if", "else", "for", "while", "switch", "catch", "try", "finally", "do", "with", "return"})
+_JS_RET_PART = r"(?:[^{\n]|\{[^}\n]*\})+"
+_JS_DECL_FN_RE = re.compile(
+    rf"(?:export\s+)?(?P<async>\basync\s+)?function\s+(?P<name>[A-Za-z_$][\w$]*)\s*\((?P<params>[^)]*)\)(?:\s*:\s*(?P<ret>{_JS_RET_PART}))?\s*\{{"
+)
+_JS_ARROW_FN_RE = re.compile(
+    rf"(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*=\s*(?P<async>\basync\s+)?\((?P<params>[^)]*)\)(?:\s*:\s*(?P<ret>{_JS_RET_PART}))?\s*=>\s*\{{"
+)
+_JS_METHOD_RE = re.compile(
+    rf"^[ \t]*(?:(?:public|private|protected|static|readonly)\s+)*(?P<async>\basync\s+)?(?P<name>[A-Za-z_$][\w$]*)\s*\((?P<params>[^)]*)\)(?:\s*:\s*(?P<ret>{_JS_RET_PART}))?\s*\{{",
+    re.MULTILINE,
+)
+
+
+def iter_js_function_blocks(masked: str) -> list[tuple[str, bool, str, str, str, int]]:
+    """Extract (name, is_async, params_str, ret_ann, body, start_line) for functions, arrows, and methods."""
+    seen_starts: set[int] = set()
+    extracted: list[tuple[str, bool, str, str, str, int]] = []
+
+    for pat, is_method in ((_JS_DECL_FN_RE, False), (_JS_ARROW_FN_RE, False), (_JS_METHOD_RE, True)):
+        for m in pat.finditer(masked):
+            name = m.group("name")
+            if is_method and name in _JS_NON_METHOD_KEYWORDS:
+                continue
+            start_pos = m.end() - 1
+            if start_pos in seen_starts:
+                continue
+            seen_starts.add(start_pos)
+            depth = 0
+            end_pos = start_pos
+            for pos in range(start_pos, min(len(masked), start_pos + 6000)):
+                if masked[pos] == "{":
+                    depth += 1
+                elif masked[pos] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = pos + 1
+                        break
+            body = masked[start_pos + 1 : max(start_pos + 1, end_pos - 1)]
+            start_line = masked[: m.start()].count("\n") + 1
+            extracted.append((name, bool(m.group("async")), m.group("params"), (m.group("ret") or "").strip(), body, start_line))
+    return extracted
+
+
 def analyze_js_ts_runtime(idx: ModuleIndex) -> list[DetectedFinding]:
     """Run Phase 15.3–15.6 static runtime analysis on a JS/TS ModuleIndex."""
     if idx.language not in ("JavaScript", "TypeScript"):
@@ -873,8 +967,9 @@ def analyze_js_ts_runtime(idx: ModuleIndex) -> list[DetectedFinding]:
     lines = masked.splitlines()
     findings: list[DetectedFinding] = []
 
-    # Collect async functions in this file for W022 (silently discarded Promise)
-    async_fns = set(re.findall(r"\basync\s+function\s+([A-Za-z_$][\w$]*)\s*\(", masked))
+    # Collect async functions (declarations, arrows, methods) for W022
+    fn_blocks = iter_js_function_blocks(masked)
+    async_fns = {name for name, is_a, _p, _r, _b, _l in fn_blocks if is_a}
 
     # W023: Listener / interval / WebSocket lifecycle in file (skip if inside useEffect, handled by FWRT001)
     if "addEventListener" in masked and "removeEventListener" not in masked and "useEffect" not in masked:
@@ -991,24 +1086,8 @@ def analyze_js_ts_runtime(idx: ModuleIndex) -> list[DetectedFinding]:
                     )
                 )
 
-    # Scan top-level / function blocks for W019-W022, W024-W025, ASYNC003
-    fn_re = re.compile(r"(?:\basync\s+)?function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)(?:\s*:\s*([^{]+))?\s*\{")
-    for m_fn in fn_re.finditer(masked):
-        fn_name = m_fn.group(1)
-        ret_ann = (m_fn.group(2) or "").strip()
-        start_pos = m_fn.end() - 1
-        depth = 0
-        end_pos = start_pos
-        for pos in range(start_pos, min(len(masked), start_pos + 6000)):
-            if masked[pos] == "{":
-                depth += 1
-            elif masked[pos] == "}":
-                depth -= 1
-                if depth == 0:
-                    end_pos = pos + 1
-                    break
-        fn_body = masked[start_pos + 1 : max(start_pos + 1, end_pos - 1)]
-        fn_start_line = masked[: m_fn.start()].count("\n") + 1
+    # Scan top-level / function / arrow / method blocks for W019-W022, W024-W025, ASYNC003
+    for fn_name, _is_a, _params_s, ret_ann, fn_body, fn_start_line in fn_blocks:
         fn_lines = fn_body.splitlines()
 
         # W019: TDZ `let`/`const` used before declaration inside same function body
@@ -1038,7 +1117,7 @@ def analyze_js_ts_runtime(idx: ModuleIndex) -> list[DetectedFinding]:
                     break
 
         # W020: Missing return value across branches (when non-void function returns value on one branch)
-        if ret_ann != "void" and "=> void" not in ret_ann:
+        if fn_name != "constructor" and ret_ann != "void" and "=> void" not in ret_ann:
             has_val_ret = bool(re.search(r"\breturn\s+[^;\s}][^;\n]*;", fn_body))
             has_bare_ret = bool(re.search(r"\breturn\s*;", fn_body))
             ends_with_ret = bool(re.search(r"\breturn\b[^;]*;\s*$", fn_body.strip()))

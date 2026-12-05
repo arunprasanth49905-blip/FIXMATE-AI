@@ -637,12 +637,25 @@ class SymbolIndexService:
         return idx
 
     @staticmethod
+    def build_python_top_roots(active_by_path: dict[str, int]) -> set[str]:
+        """Precompute top-level package/module names for O(1) local-import checks."""
+        roots: set[str] = set()
+        for p in active_by_path:
+            slash = p.find("/")
+            if slash != -1:
+                roots.add(p[:slash])
+            elif p.endswith(".py"):
+                roots.add(p[:-3])
+        return roots
+
+    @staticmethod
     def resolve_python_target(
         importer_rel: str,
         level: int,
         module_spec: str,
         imported_name: Optional[str],
         active_by_path: dict[str, int],
+        active_top_roots: Optional[set[str]] = None,
     ) -> tuple[Optional[int], str, bool]:
         """
         Resolve a Python import to (file_id_or_None, expected_label, is_local_candidate).
@@ -683,9 +696,12 @@ class SymbolIndexService:
             return None, "", False
         parts = module_spec.split(".")
         top = parts[0]
-        top_exists = any(
-            p == f"{top}.py" or p.startswith(f"{top}/") for p in active_by_path
-        )
+        if active_top_roots is not None:
+            top_exists = top in active_top_roots
+        else:
+            top_exists = any(
+                p == f"{top}.py" or p.startswith(f"{top}/") for p in active_by_path
+            )
         if not top_exists:
             return None, module_spec, False
 

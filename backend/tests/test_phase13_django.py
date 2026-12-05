@@ -79,7 +79,7 @@ def test_django_cross_file_url_view_param_check_and_kwargs_safe() -> None:
         ),
     }
     g_findings, _ = graph.analyze_dependencies([pf_views, pf_urls], bad_srcs, is_full_project=True)
-    dj = [f for f in g_findings.get(2, []) if f.rule_id == "DJANGO005"]
+    dj = [f for f in g_findings.get(2, []) if f.rule_id == "DJANGO006"]
     assert len(dj) == 1
     assert "pk" in dj[0].title
 
@@ -95,4 +95,4 @@ def test_django_cross_file_url_view_param_check_and_kwargs_safe() -> None:
         ),
     }
     g_clean, _ = graph.analyze_dependencies([pf_views, pf_urls], good_srcs, is_full_project=True)
-    assert [f for f in g_clean.get(2, []) if f.rule_id == "DJANGO005"] == []
+    assert [f for f in g_clean.get(2, []) if f.rule_id == "DJANGO006"] == []
