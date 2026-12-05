@@ -10,6 +10,7 @@ from app.models.project_file import ProjectFile
 from app.services.analysis_types import DetectedFinding
 from app.services.framework_analysis_service import analyze_python_frameworks
 from app.services.fullstack_integration_service import analyze_fullstack_integration
+from app.services.interprocedural_analysis_service import analyze_interprocedural_dataflow
 from app.services.runtime_analysis_service import analyze_runtime_behavior
 from app.services.javascript_analysis_service import compute_ts_type_block_lines
 from app.services.symbol_index_service import (
@@ -1071,5 +1072,11 @@ class ProjectGraphService:
         )
         for fid, rt_items in rt_findings.items():
             findings_by_file[fid].extend(rt_items)
+
+        df_findings = analyze_interprocedural_dataflow(
+            list(indices_by_id.values()), target_file_ids=target_file_ids
+        )
+        for fid, df_items in df_findings.items():
+            findings_by_file[fid].extend(df_items)
 
         return dict(findings_by_file), dict(edges)
