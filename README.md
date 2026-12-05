@@ -1,6 +1,6 @@
 # FIXMATE AI
 
-**AI-Based Software Bug Detection and Autonomous Code Repair — Phase 1, 2 & 3**
+**AI-Based Software Bug Detection and Autonomous Code Repair — Phases 1–18 (Final Development and Deployment Preparation)**
 
 FIXMATE AI is a modular developer platform built with FastAPI, SQLAlchemy 2.0, Alembic, SQLite, Google Gemini (`google-genai` SDK), and a React 19 + TypeScript + Vite developer dashboard.
 
@@ -39,13 +39,28 @@ Set `ALLOWED_WORKSPACE_ROOTS` in `backend/.env` as a JSON array or comma-separat
 - `POST /projects/{id}/analyze`, `GET /projects/{id}/findings`
 - `GET /analyses`, `GET /analyses/{id}`, `GET /analyses/{id}/findings`
 
+## Production Deployment (Render + Vercel)
+
+### Backend on Render (`render.yaml`)
+1. Connect this repository in the Render Dashboard (Blueprint or Web Service with Root Directory `backend`).
+2. Render builds with `pip install -r requirements.txt` and starts with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+3. Health check endpoint: `/api/v1/health`.
+4. Set required environment variables in Render (`GEMINI_API_KEY`, `CORS_ORIGINS=["https://<your-vercel-app>.vercel.app"]`). See [DEPLOYMENT_ENVIRONMENT_VARIABLES.md](DEPLOYMENT_ENVIRONMENT_VARIABLES.md).
+
+### Frontend on Vercel (`vercel.json`)
+1. Import this repository in Vercel (uses `cd frontend && npm ci`, `cd frontend && npm run build`, output `frontend/dist`, and SPA rewrite to `/index.html`).
+2. Set `VITE_API_BASE_URL=https://<your-render-service>.onrender.com/api/v1` in Vercel Environment Variables.
+3. Never place `GEMINI_API_KEY` or backend secrets in `VITE_*` variables.
+
 ## Testing Instructions
 ```powershell
-$env:PYTHONPATH="backend"; backend\.venv\Scripts\python.exe -m pytest backend\tests -v
-cd frontend; npm.cmd test; .\node_modules\.bin\tsc.cmd -b; npm.cmd run build
+cd backend; python -m pytest -q
+cd frontend; npm.cmd test -- --run; npx.cmd tsc -b; npm.cmd run build
 ```
 
 ## Known Limitations
-- TypeScript analysis uses deterministic syntax/pattern checks without invoking `tsc` on untrusted user code; full cross-file type checking is deferred.
-- Autonomous patch/repair application (`Code Repairs`), `Analytics`, and `History` views remain Phase 4+ features (**Coming Soon**).
-- Residual TOCTOU window exists on Windows due to lack of kernel `O_NOFOLLOW`, mitigated via immediate pre-open revalidation and `fstat` checks.
+- **Render Free-Tier Persistence:** Render's free web service filesystem is ephemeral; SQLite (`fixmate.db`), `workspaces/`, and `backups/` do not persist across restarts/redeploys without a paid Persistent Disk or managed PostgreSQL migration.
+- **No Docker Sandbox Execution:** All analysis is pure static/AST/lexical analysis; arbitrary user code execution is not performed and Docker-in-Docker is unsupported on standard Render web services.
+- **Single-Tenant Architecture:** Multi-user JWT authentication and application-level rate limiting are not included in this baseline.
+- **TypeScript Analysis Scope:** Uses deterministic syntax/semantic checks without invoking `tsc` on untrusted user code.
+- **Frontend History View:** `History` remains a placeholder (`ComingSoonView`), while `Analytics`, `Settings`, `Code Repairs`, `Code Analysis`, `Bug Detection`, and `Projects` are implemented.

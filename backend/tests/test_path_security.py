@@ -266,3 +266,24 @@ def test_api_rejects_outside_workspace_project_and_protected_file(
         json={"relative_path": ".env", "size_bytes": 10},
     )
     assert env_file.status_code == 403
+
+
+def test_env_example_workspace_configuration_is_valid_when_loaded(tmp_path: Path) -> None:
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    loaded = Settings(_env_file=str(env_example))
+    assert len(loaded.allowed_workspace_roots) >= 1
+    assert Path(loaded.allowed_workspace_roots[0]).is_absolute()
+
+    service = PathSecurityService(loaded)
+    service.ensure_default_workspace()
+    roots = service.get_validated_workspace_roots()
+    assert len(roots) >= 1
+    assert all(r.is_absolute() for r in roots)
+
+    bad_rel = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'rel.db').as_posix()}",
+        allowed_workspace_roots=["./workspaces"],
+    )
+    with pytest.raises(AppException) as exc:
+        PathSecurityService(bad_rel).get_validated_workspace_roots()
+    assert exc.value.code == "INVALID_WORKSPACE_ROOT"
