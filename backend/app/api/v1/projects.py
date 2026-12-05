@@ -5,7 +5,9 @@ from typing import Optional
 from fastapi import APIRouter, Body, Depends, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.auth import get_current_user
 from app.db.session import get_db
+from app.models.user import User
 from app.schemas.domain import (
     AnalyzeProjectRequest,
     BugFindingRead,
@@ -31,40 +33,63 @@ router = APIRouter(prefix="/projects", tags=["Projects"])
 
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
 async def create_project(
-    payload: ProjectCreate, request: Request, db: Session = Depends(get_db)
+    payload: ProjectCreate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> ProjectRead:
-    """Register a new project in SQLite with an automatic or validated workspace."""
+    """Register a new project in SQLite owned by the authenticated user."""
     project = DomainService.create_project(
-        db, payload, path_security=request.app.state.path_security
+        db,
+        payload,
+        path_security=request.app.state.path_security,
+        owner_id=current_user.id,
     )
     return DomainService.serialize_project(db, project)
 
 
 @router.get("", response_model=list[ProjectRead])
-async def list_projects(db: Session = Depends(get_db)) -> list[ProjectRead]:
-    """List all registered projects with active file counts."""
-    return DomainService.list_projects_with_counts(db)
+async def list_projects(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ProjectRead]:
+    """List projects accessible to the authenticated user."""
+    owner_filter = None if current_user.role == "admin" else current_user.id
+    return DomainService.list_projects_with_counts(db, owner_id=owner_filter)
 
 
 @router.get("/{project_id}", response_model=ProjectRead)
-async def get_project(project_id: int, db: Session = Depends(get_db)) -> ProjectRead:
-    """Retrieve a single project by ID."""
-    project = DomainService.get_project(db, project_id)
+async def get_project(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ProjectRead:
+    """Retrieve a single project by ID after ownership verification."""
+    project = DomainService.assert_project_access(db, project_id, current_user)
     return DomainService.serialize_project(db, project)
 
 
 @router.patch("/{project_id}", response_model=ProjectRead)
 async def update_project(
-    project_id: int, payload: ProjectUpdate, db: Session = Depends(get_db)
+    project_id: int,
+    payload: ProjectUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> ProjectRead:
-    """Update project metadata or status."""
+    """Update project metadata or status after ownership verification."""
+    DomainService.assert_project_access(db, project_id, current_user)
     project = DomainService.update_project(db, project_id, payload)
     return DomainService.serialize_project(db, project)
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_project(project_id: int, db: Session = Depends(get_db)) -> None:
-    """Delete a project and cascade-delete its files and analyses."""
+async def delete_project(
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    """Delete a project after ownership verification."""
+    DomainService.assert_project_access(db, project_id, current_user)
     DomainService.delete_project(db, project_id)
 
 
@@ -77,9 +102,11 @@ async def register_project_file(
     project_id: int,
     payload: ProjectFileCreate,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ProjectFileRead:
-    """Register source-file metadata for a project after path validation."""
+    """Register source-file metadata for a project after ownership and path validation."""
+    DomainService.assert_project_access(db, project_id, current_user)
     pf = DomainService.register_project_file(
         db, project_id, payload, path_security=request.app.state.path_security
     )
@@ -88,9 +115,12 @@ async def register_project_file(
 
 @router.get("/{project_id}/files", response_model=list[ProjectFileRead])
 async def list_project_files(
-    project_id: int, db: Session = Depends(get_db)
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> list[ProjectFileRead]:
-    """List active registered source-file metadata for a project."""
+    """List active registered source-file metadata for an authorized project."""
+    DomainService.assert_project_access(db, project_id, current_user)
     return [
         ProjectFileRead.model_validate(pf)
         for pf in DomainService.list_project_files(db, project_id)
@@ -106,9 +136,11 @@ async def create_managed_file(
     project_id: int,
     payload: ManagedFileCreateRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ProjectFileRead:
-    """Create a new source file inside the project's managed workspace."""
+    """Create a new source file inside the authorized project's managed workspace."""
+    DomainService.assert_project_access(db, project_id, current_user)
     pf = DomainService.create_managed_file(
         db,
         project_id,
@@ -128,9 +160,11 @@ async def upload_managed_files(
     project_id: int,
     payload: FileUploadRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> FileUploadResponse:
-    """Upload validated source files into the project's managed workspace."""
+    """Upload validated source files into the authorized project's managed workspace."""
+    DomainService.assert_project_access(db, project_id, current_user)
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit():
         max_http_bytes = request.app.state.settings.max_upload_total_bytes * 2
@@ -157,9 +191,11 @@ async def read_project_file_content(
     project_id: int,
     file_id: int,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> FileContentResponse:
-    """Read UTF-8 content of an active file in the project's managed workspace."""
+    """Read UTF-8 content of an active file in the authorized project's managed workspace."""
+    DomainService.assert_project_access(db, project_id, current_user)
     return DomainService.read_project_file_content(
         db,
         project_id,
@@ -175,9 +211,11 @@ async def update_project_file_content(
     file_id: int,
     payload: FileContentUpdateRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> FileContentResponse:
     """Atomically save edited UTF-8 content to an existing managed project file."""
+    DomainService.assert_project_access(db, project_id, current_user)
     return DomainService.update_project_file_content(
         db,
         project_id,
@@ -193,9 +231,11 @@ async def delete_project_file(
     project_id: int,
     file_id: int,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> None:
-    """Delete a managed file from the project workspace."""
+    """Delete a managed file from the authorized project workspace."""
+    DomainService.assert_project_access(db, project_id, current_user)
     DomainService.delete_project_file(
         db, project_id, file_id, path_security=request.app.state.path_security
     )
@@ -203,9 +243,13 @@ async def delete_project_file(
 
 @router.post("/{project_id}/scan-files", response_model=FileScanResponse)
 async def scan_project_files(
-    project_id: int, request: Request, db: Session = Depends(get_db)
+    project_id: int,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> FileScanResponse:
-    """Safely discover and index supported source files for a project."""
+    """Safely discover and index supported source files for an authorized project."""
+    DomainService.assert_project_access(db, project_id, current_user)
     discovery = FileDiscoveryService(
         request.app.state.settings,
         request.app.state.path_security,
@@ -222,9 +266,11 @@ async def analyze_project(
     project_id: int,
     request: Request,
     payload: Optional[AnalyzeProjectRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CodeAnalysisRead:
-    """Run static and optional Gemini-assisted bug detection on indexed project files."""
+    """Run static and optional Gemini-assisted bug detection on authorized project files."""
+    DomainService.assert_project_access(db, project_id, current_user)
     opts = payload or AnalyzeProjectRequest()
     analyzer = CodeAnalysisService(
         request.app.state.settings,
@@ -241,9 +287,12 @@ async def analyze_project(
 
 @router.get("/{project_id}/findings", response_model=list[BugFindingRead])
 async def list_project_findings(
-    project_id: int, db: Session = Depends(get_db)
+    project_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> list[BugFindingRead]:
-    """List all bug findings across analyses for a project."""
+    """List all bug findings across analyses for an authorized project."""
+    DomainService.assert_project_access(db, project_id, current_user)
     return [
         DomainService.serialize_finding(f)
         for f in DomainService.list_project_findings(db, project_id)

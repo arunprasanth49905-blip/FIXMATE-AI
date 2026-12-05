@@ -258,6 +258,7 @@ class RepairService:
         db: Session,
         *,
         project_id: Optional[int] = None,
+        owner_id: Optional[int] = None,
         file_id: Optional[int] = None,
         finding_id: Optional[int] = None,
         approval_status: Optional[str] = None,
@@ -267,6 +268,10 @@ class RepairService:
         offset: int = 0,
     ) -> list[Repair]:
         stmt = select(Repair)
+        if owner_id is not None:
+            stmt = stmt.join(Project, Repair.project_id == Project.id).where(
+                Project.owner_id == owner_id
+            )
         if project_id is not None:
             stmt = stmt.where(Repair.project_id == project_id)
         if file_id is not None:
@@ -424,7 +429,7 @@ class RepairService:
                 status_code=400,
             )
 
-        project, pf, _, _, _ = RepairService._validate_finding_scope(
+        project, pf, _, finding, _ = RepairService._validate_finding_scope(
             db,
             project_id=repair.project_id,
             file_id=repair.project_file_id,
@@ -474,6 +479,9 @@ class RepairService:
         repair.status = "applied"
         repair.applied_at = now
         repair.error_message = None
+        if finding.status in ("open", "reopened"):
+            finding.status = "in_progress"
+            finding.updated_at = now
         db.add(
             RepairHistory(
                 repair_id=repair.id,
@@ -580,8 +588,11 @@ class RepairService:
         repair.verification_status = verification_status
         repair.verification_summary = summary
         repair.verified_by_tests = verification_status == "passed"
+        verify_now = datetime.now(timezone.utc)
         if verification_status == "passed":
-            finding.status = "repaired"
+            finding.status = "resolved"
+            finding.resolved_at = verify_now
+            finding.updated_at = verify_now
 
         db.add(
             RepairHistory(
@@ -712,8 +723,14 @@ class RepairService:
         repair.status = "reverted"
         repair.rolled_back_at = now
         repair.verified_by_tests = False
-        if finding.status == "repaired":
+        if finding.status == "resolved":
+            finding.status = "reopened"
+            finding.resolved_at = None
+            finding.updated_at = now
+        elif finding.status == "in_progress":
             finding.status = "open"
+            finding.resolved_at = None
+            finding.updated_at = now
 
         db.add(
             RepairHistory(

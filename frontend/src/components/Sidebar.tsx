@@ -3,16 +3,16 @@ import {
   BarChart3,
   Bug,
   FolderGit2,
-  History,
   LayoutDashboard,
   SearchCode,
   Settings,
   ShieldCheck,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
-import type { NavItem, NavSectionId } from '../types/api';
+import type { NavItem, NavSectionId, UserRole } from '../types/api';
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'Dashboard', phase: 1 },
@@ -21,7 +21,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'bug-detection', label: 'Bug Detection', phase: 1 },
   { id: 'code-repairs', label: 'Code Repairs', phase: 1 },
   { id: 'analytics', label: 'Analytics', phase: 1 },
-  { id: 'history', label: 'History', phase: 2 },
+  { id: 'users', label: 'User Management', phase: 1 },
   { id: 'settings', label: 'Settings', phase: 1 },
 ];
 
@@ -32,18 +32,28 @@ const NAV_ICONS: Record<NavSectionId, ComponentType<{ size?: number }>> = {
   'bug-detection': Bug,
   'code-repairs': Wrench,
   analytics: BarChart3,
-  history: History,
+  users: Users,
   settings: Settings,
 };
 
 interface SidebarProps {
   activeSection: NavSectionId;
+  userRole: UserRole;
   onSelectSection: (section: NavSectionId) => void;
   isOpen: boolean;
   onClose: () => void;
 }
 
-export function Sidebar({ activeSection, onSelectSection, isOpen, onClose }: SidebarProps) {
+export function Sidebar({
+  activeSection,
+  userRole,
+  onSelectSection,
+  isOpen,
+  onClose,
+}: SidebarProps) {
+  const visibleItems = NAV_ITEMS.filter((item) =>
+    userRole === 'admin' ? true : item.id !== 'users' && item.id !== 'settings'
+  );
   return (
     <>
       <div
@@ -74,7 +84,7 @@ export function Sidebar({ activeSection, onSelectSection, isOpen, onClose }: Sid
 
         <nav className="sidebar-nav">
           <div className="nav-section-label">Workspace</div>
-          {NAV_ITEMS.map((item) => {
+          {visibleItems.map((item) => {
             const Icon = NAV_ICONS[item.id];
             const isActive = activeSection === item.id;
             return (

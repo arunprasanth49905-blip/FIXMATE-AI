@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -98,9 +99,11 @@ def test_phase9_finding_compatible_with_phase4_repair_approval_workflow(tmp_path
         gemini_api_key="AIzaFakePhase9RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     app = create_app(settings)
     with TestClient(app) as client:
+        login_test_client(client)
         pid = client.post(
             "/api/v1/projects", json={"name": "p9-repair", "root_path": str(proj_dir)}
         ).json()["id"]

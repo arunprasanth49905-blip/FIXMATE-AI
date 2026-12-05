@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.core.exceptions import AppException
@@ -61,6 +62,7 @@ def _make_configured_client(tmp_path: Path) -> tuple[TestClient, Path]:
         gemini_model="gemini-2.5-flash",
         cors_origins=["http://localhost:5173"],
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     app = create_app(settings)
     return TestClient(app), ws
@@ -69,6 +71,7 @@ def _make_configured_client(tmp_path: Path) -> tuple[TestClient, Path]:
 def test_repair_lifecycle_generate_preview_approve_apply_verify_rollback(tmp_path: Path) -> None:
     test_client, ws = _make_configured_client(tmp_path)
     with test_client as client:
+        login_test_client(client)
         orig_code = "def f(items=[]):\n    return items\n"
         fixed_code = "def f(items=None):\n    if items is None:\n        items = []\n    return items\n"
         pid, fid, aid, finding_id, orig_sha = _setup_project_and_finding(
@@ -204,6 +207,7 @@ def test_repair_lifecycle_generate_preview_approve_apply_verify_rollback(tmp_pat
 def test_repair_generation_validation_errors_and_gemini_failures(tmp_path: Path) -> None:
     test_client, ws = _make_configured_client(tmp_path)
     with test_client as client:
+        login_test_client(client)
         pid, fid, aid, finding_id, orig_sha = _setup_project_and_finding(client, ws, name="val-proj")
         pid2, fid2, aid2, finding2, _ = _setup_project_and_finding(client, ws, name="other-proj")
 
@@ -303,6 +307,7 @@ def test_repair_generation_validation_errors_and_gemini_failures(tmp_path: Path)
 def test_repair_reject_concurrent_edit_atomic_failure_and_verification_outcomes(tmp_path: Path) -> None:
     test_client, ws = _make_configured_client(tmp_path)
     with test_client as client:
+        login_test_client(client)
         orig_code = "def f(items=[]):\n    return items\n"
         still_buggy = "def f(items=[]):\n    x = 1\n    return items\n"
         syntax_err_code = "def f(:\n    pass\n"

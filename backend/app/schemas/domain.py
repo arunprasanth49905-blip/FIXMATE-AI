@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 ProjectStatus = Literal["active", "archived"]
 AnalysisStatus = Literal["pending", "running", "completed", "partial", "failed"]
 BugSeverity = Literal["critical", "high", "medium", "low", "informational"]
-BugStatus = Literal["open", "acknowledged", "repaired", "dismissed"]
+BugStatus = Literal["open", "in_progress", "resolved", "reopened", "dismissed"]
 RepairStatus = Literal["proposed", "approved", "applied", "rejected", "reverted"]
 
 
@@ -139,6 +139,7 @@ class BugFindingUpdate(BaseModel):
     status: Optional[BugStatus] = None
     severity: Optional[BugSeverity] = None
     description: Optional[str] = Field(default=None, min_length=1, max_length=8000)
+    dismissal_reason: Optional[str] = Field(default=None, max_length=1000)
 
 
 class BugFindingRead(BaseModel):
@@ -161,8 +162,11 @@ class BugFindingRead(BaseModel):
     line_end: Optional[int]
     column_number: Optional[int] = None
     status: str
+    dismissal_reason: Optional[str] = None
     confidence: Optional[float]
     created_at: datetime
+    updated_at: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
 
 
 class RepairCreate(BaseModel):
@@ -296,6 +300,9 @@ class DashboardOverviewResponse(BaseModel):
     total_analyses: int = Field(ge=0)
     total_open_findings: int = Field(ge=0)
     total_repairs: int = Field(ge=0)
+    total_users: int = Field(default=0, ge=0)
+    active_bugs: int = Field(default=0, ge=0)
+    resolved_bugs: int = Field(default=0, ge=0)
     recent_analyses: list[CodeAnalysisRead]
 
 

@@ -39,13 +39,38 @@ Set `ALLOWED_WORKSPACE_ROOTS` in `backend/.env` as a JSON array or comma-separat
 - `POST /projects/{id}/analyze`, `GET /projects/{id}/findings`
 - `GET /analyses`, `GET /analyses/{id}`, `GET /analyses/{id}/findings`
 
+## Database Migrations (Alembic Authority)
+Alembic (`backend/alembic/`) is the single schema migration authority for `fixmate.db`. Application startup does not silently create or alter production tables.
+
+From `backend/`:
+```powershell
+# Check current revision and heads
+.\.venv\Scripts\alembic.exe current
+.\.venv\Scripts\alembic.exe heads
+
+# Upgrade a fresh or existing local database to the latest revision
+.\.venv\Scripts\alembic.exe upgrade head
+
+# Start the backend after migrations
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8001
+```
+
+## Administrator Bootstrap & Secure Password Setup
+- On startup, if no administrator exists and `ADMIN_PASSWORD` is configured, the backend bootstraps the single administrator account (`ADMIN_EMAIL`, default `admin@fixmate.local`).
+- To set or reset the existing administrator password securely without storing plaintext secrets in `.env` or CLI arguments:
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m app.cli.reset_admin_password
+```
+
 ## Production Deployment (Render + Vercel)
 
 ### Backend on Render (`render.yaml`)
 1. Connect this repository in the Render Dashboard (Blueprint or Web Service with Root Directory `backend`).
-2. Render builds with `pip install -r requirements.txt` and starts with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+2. Render builds with `pip install -r requirements.txt` and starts with `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
 3. Health check endpoint: `/api/v1/health`.
-4. Set required environment variables in Render (`GEMINI_API_KEY`, `CORS_ORIGINS=["https://<your-vercel-app>.vercel.app"]`). See [DEPLOYMENT_ENVIRONMENT_VARIABLES.md](DEPLOYMENT_ENVIRONMENT_VARIABLES.md).
+4. Set required environment variables in Render (`JWT_SECRET_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS=["https://<your-vercel-app>.vercel.app"]`, `DATABASE_URL`). See [DEPLOYMENT_ENVIRONMENT_VARIABLES.md](DEPLOYMENT_ENVIRONMENT_VARIABLES.md).
+5. Note: This repository preparation does not deploy the application or provision paid persistent storage.
 
 ### Frontend on Vercel (`vercel.json`)
 1. Import this repository in Vercel (uses `cd frontend && npm ci`, `cd frontend && npm run build`, output `frontend/dist`, and SPA rewrite to `/index.html`).
@@ -54,12 +79,12 @@ Set `ALLOWED_WORKSPACE_ROOTS` in `backend/.env` as a JSON array or comma-separat
 
 ## Testing Instructions
 ```powershell
-cd backend; python -m pytest -q
+cd backend; .\.venv\Scripts\python.exe -m pytest -q
 cd frontend; npm.cmd test -- --run; npx.cmd tsc -b; npm.cmd run build
 ```
 
 ## Known Limitations
-- **Render Free-Tier Persistence:** Render's free web service filesystem is ephemeral; SQLite (`fixmate.db`), `workspaces/`, and `backups/` do not persist across restarts/redeploys without a paid Persistent Disk or managed PostgreSQL migration.
+- **Render Free-Tier Persistence:** Render's free web service filesystem is ephemeral; SQLite (`fixmate.db`), `workspaces/`, and `backups/` do not persist across restarts/redeploys and are not suitable for durable multi-user production data without a paid Persistent Disk or managed PostgreSQL migration.
 - **No Docker Sandbox Execution:** All analysis is pure static/AST/lexical analysis; arbitrary user code execution is not performed and Docker-in-Docker is unsupported on standard Render web services.
 - **Single-Tenant Architecture:** Multi-user JWT authentication and application-level rate limiting are not included in this baseline.
 - **TypeScript Analysis Scope:** Uses deterministic syntax/semantic checks without invoking `tsc` on untrusted user code.

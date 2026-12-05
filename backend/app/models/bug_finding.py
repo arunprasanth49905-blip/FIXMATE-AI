@@ -24,6 +24,7 @@ class BugFinding(Base):
     __tablename__ = "bug_findings"
     __table_args__ = (
         Index("ix_bug_findings_analysis_id", "analysis_id"),
+        Index("ix_bug_findings_status", "status"),
         Index("ix_bug_findings_severity_status", "severity", "status"),
     )
 
@@ -47,9 +48,16 @@ class BugFinding(Base):
     line_end: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     column_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    dismissal_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
     analysis: Mapped["CodeAnalysis"] = relationship(back_populates="findings")

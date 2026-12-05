@@ -22,6 +22,7 @@ interface AnalyticsViewProps {
   projects: ProjectRead[];
   selectedProjectId: number | null;
   overview: DashboardOverviewResponse | null;
+  refreshTrigger?: number;
   onSelectProject: (projectId: number | null) => void;
 }
 
@@ -31,11 +32,13 @@ export function AnalyticsView({
   projects,
   selectedProjectId,
   overview,
+  refreshTrigger = 0,
   onSelectProject,
 }: AnalyticsViewProps) {
   const [analyses, setAnalyses] = useState<CodeAnalysisRead[]>([]);
   const [findings, setFindings] = useState<BugFindingRead[]>([]);
   const [repairs, setRepairs] = useState<RepairRead[]>([]);
+  const [severityScope, setSeverityScope] = useState<'active' | 'historical'>('active');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
@@ -89,7 +92,7 @@ export function AnalyticsView({
 
   useEffect(() => {
     void loadAnalytics();
-  }, [loadAnalytics]);
+  }, [loadAnalytics, refreshTrigger]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -101,17 +104,51 @@ export function AnalyticsView({
     return projects.reduce((sum, p) => sum + p.file_count, 0);
   }, [projects, selectedProject]);
 
+  const visibleFindings = useMemo(() => {
+    const seen = new Set<string>();
+    const deduped: BugFindingRead[] = [];
+    for (const f of findings) {
+      if (f.status === 'dismissed' && f.dismissal_reason === 'Superseded by newer analysis') {
+        continue;
+      }
+      const key =
+        f.project_file_id !== null
+          ? `file:${f.project_file_id}:${(f.rule_id ?? '').trim()}:${f.title.trim()}`
+          : `id:${f.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(f);
+    }
+    return deduped;
+  }, [findings]);
+
   const openFindings = useMemo(
-    () => findings.filter((f) => f.status.toLowerCase() === 'open'),
-    [findings]
+    () =>
+      visibleFindings.filter((f) => {
+        const s = f.status.toLowerCase();
+        return s === 'open' || s === 'in_progress' || s === 'reopened';
+      }),
+    [visibleFindings]
+  );
+
+  const resolvedFindingsCount = useMemo(
+    () => visibleFindings.filter((f) => f.status.toLowerCase() === 'resolved').length,
+    [visibleFindings]
+  );
+
+  const reopenedFindingsCount = useMemo(
+    () => visibleFindings.filter((f) => f.status.toLowerCase() === 'reopened').length,
+    [visibleFindings]
   );
 
   const openFindingsCount = useMemo<number | null>(() => {
     if (selectedProjectId !== null) {
       return openFindings.length;
     }
-    return overview ? overview.total_open_findings : null;
+    return overview ? (overview.active_bugs ?? overview.total_open_findings) : null;
   }, [selectedProjectId, openFindings.length, overview]);
+
+  const severitySourceFindings = severityScope === 'active' ? openFindings : visibleFindings;
 
   const severityCounts = useMemo(() => {
     const counts: Record<string, number> = {
@@ -121,16 +158,17 @@ export function AnalyticsView({
       low: 0,
       informational: 0,
     };
-    for (const f of openFindings) {
+    for (const f of severitySourceFindings) {
       const key = f.severity.toLowerCase();
       counts[key] = (counts[key] ?? 0) + 1;
     }
     return counts;
-  }, [openFindings]);
+  }, [severitySourceFindings]);
 
   const repairStats = useMemo(() => {
     const generated = repairs.length;
     const completed = repairs.filter((r) => r.application_status === 'applied').length;
+    const rolledBack = repairs.filter((r) => r.application_status === 'rolled_back').length;
     const verified = repairs.filter(
       (r) =>
         r.verification_status === 'passed' ||
@@ -138,9 +176,18 @@ export function AnalyticsView({
         r.verification_status === 'inconclusive'
     );
     const passed = verified.filter((r) => r.verification_status === 'passed').length;
+    const failed = verified.filter((r) => r.verification_status === 'failed').length;
     const successRate =
       verified.length > 0 ? `${Math.round((passed / verified.length) * 100)}%` : null;
-    return { generated, completed, passed, verifiedCount: verified.length, successRate };
+    return {
+      generated,
+      completed,
+      rolledBack,
+      passed,
+      failed,
+      verifiedCount: verified.length,
+      successRate,
+    };
   }, [repairs]);
 
   const sortedActivity = useMemo(() => {
@@ -250,11 +297,27 @@ export function AnalyticsView({
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-label">Open Findings</span>
+              <span className="kv-label">Active Bugs</span>
               <span className="kv-value" data-testid="analytics-finding-count">
                 {openFindingsCount !== null ? openFindingsCount : 'Unavailable'}
               </span>
             </div>
+            {selectedProjectId !== null && (
+              <>
+                <div className="kv-item">
+                  <span className="kv-label">Historical Findings</span>
+                  <span className="kv-value" data-testid="analytics-historical-count">
+                    {visibleFindings.length}
+                  </span>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-label">Resolved / Reopened</span>
+                  <span className="kv-value" data-testid="analytics-resolved-reopened">
+                    {resolvedFindingsCount} resolved · {reopenedFindingsCount} reopened
+                  </span>
+                </div>
+              </>
+            )}
           </div>
         )}
       </section>
@@ -267,29 +330,55 @@ export function AnalyticsView({
               <div className="card-title-group">
                 <h3 className="card-title">
                   <FolderGit2 size={16} />
-                  <span>Open Findings by Severity</span>
+                  <span>
+                    {severityScope === 'active'
+                      ? 'Active Findings by Severity'
+                      : 'Historical Findings by Severity'}
+                  </span>
                 </h3>
                 <p className="card-subtitle">
                   {selectedProject
-                    ? `Open findings breakdown for ${selectedProject.name}`
-                    : 'Select a project to inspect open finding severity distribution'}
+                    ? `${severityScope === 'active' ? 'Active' : 'Historical'} findings breakdown for ${selectedProject.name}`
+                    : 'Select a project to inspect finding severity distribution'}
                 </p>
               </div>
+              {selectedProjectId !== null && (
+                <div className="toolbar-actions">
+                  <button
+                    type="button"
+                    className={`btn ${severityScope === 'active' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setSeverityScope('active')}
+                  >
+                    Active
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${severityScope === 'historical' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setSeverityScope('historical')}
+                  >
+                    Historical
+                  </button>
+                </div>
+              )}
             </div>
 
             {selectedProjectId === null ? (
               <div className="empty-state">
                 <h4 className="empty-title">Select a Project</h4>
                 <p className="empty-desc">
-                  Choose a specific project above to compute open findings by severity without
+                  Choose a specific project above to compute findings by severity without
                   redundant workspace-wide queries.
                 </p>
               </div>
-            ) : openFindings.length === 0 ? (
+            ) : severitySourceFindings.length === 0 ? (
               <div className="empty-state">
-                <h4 className="empty-title">No Open Findings</h4>
+                <h4 className="empty-title">
+                  {severityScope === 'active' ? 'No Active Findings' : 'No Historical Findings'}
+                </h4>
                 <p className="empty-desc">
-                  No open findings remain for {selectedProject?.name}.
+                  {severityScope === 'active'
+                    ? `No active findings remain for ${selectedProject?.name}.`
+                    : `No findings recorded yet for ${selectedProject?.name}.`}
                 </p>
               </div>
             ) : (
@@ -353,6 +442,12 @@ export function AnalyticsView({
                   <span className="kv-label">Verified Success Rate</span>
                   <span className="kv-value" data-testid="analytics-repair-rate">
                     {repairStats.successRate ?? 'N/A (no verified repairs)'}
+                  </span>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-label">Failed / Rolled Back</span>
+                  <span className="kv-value" data-testid="analytics-repairs-failed-rollback">
+                    {repairStats.failed} failed · {repairStats.rolledBack} rolled back
                   </span>
                 </div>
               </div>

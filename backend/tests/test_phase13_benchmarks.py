@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -233,10 +234,12 @@ def test_phase13_benchmarks_performance_and_repair_compat(tmp_path: Path) -> Non
         gemini_api_key="AIzaFakePhase13RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     orig = "from pydantic import BaseModel, Field\nclass M(BaseModel):\n    tags: list = Field(default_factory=[])\n"
     fixed = "from pydantic import BaseModel, Field\nclass M(BaseModel):\n    tags: list = Field(default_factory=list)\n"
     with TestClient(create_app(settings)) as client:
+        login_test_client(client)
         pid = client.post("/api/v1/projects", json={"name": "p13", "root_path": str(proj_dir)}).json()["id"]
         created = client.post(f"/api/v1/projects/{pid}/files/create", json={"relative_path": "schema.py", "content": orig}).json()
         run = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False}).json()

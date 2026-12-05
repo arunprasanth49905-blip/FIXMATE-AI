@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -410,10 +411,12 @@ def test_phase15_benchmarks_performance_and_repair_compat(tmp_path: Path) -> Non
         gemini_api_key="AIzaFakePhase15RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     py_orig = "def load_cfg():\n    f = open('cfg.txt', 'r')\n    return f.read()\n"
     py_fixed = "def load_cfg():\n    with open('cfg.txt', 'r') as f:\n        return f.read()\n"
     with TestClient(create_app(settings)) as client:
+        login_test_client(client)
         pid = client.post("/api/v1/projects", json={"name": "p15", "root_path": str(proj_dir)}).json()["id"]
         created = client.post(
             f"/api/v1/projects/{pid}/files/create",

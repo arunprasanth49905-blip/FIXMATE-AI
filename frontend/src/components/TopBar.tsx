@@ -1,10 +1,13 @@
-import { Menu, Plus, RefreshCw } from 'lucide-react';
+import { LogOut, Menu, Plus, RefreshCw } from 'lucide-react';
+import type { UserRead } from '../types/api';
 
 interface TopBarProps {
   title: string;
   backendStatus: 'loading' | 'connected' | 'degraded' | 'error';
+  currentUser: UserRead;
   onRefresh: () => void;
   onNewAnalysis: () => void;
+  onLogout: () => void;
   onOpenMenu: () => void;
   isRefreshing: boolean;
 }
@@ -12,8 +15,10 @@ interface TopBarProps {
 export function TopBar({
   title,
   backendStatus,
+  currentUser,
   onRefresh,
   onNewAnalysis,
+  onLogout,
   onOpenMenu,
   isRefreshing,
 }: TopBarProps) {
@@ -58,6 +63,21 @@ export function TopBar({
         <button type="button" className="btn btn-primary" onClick={onNewAnalysis}>
           <Plus size={15} />
           <span>New Analysis</span>
+        </button>
+
+        <div className="topbar-user-pill" data-testid="topbar-user-info">
+          <span className="topbar-user-name">{currentUser.full_name}</span>
+          <span className={`role-pill role-${currentUser.role}`}>{currentUser.role}</span>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={onLogout}
+          aria-label="Logout"
+        >
+          <LogOut size={15} />
+          <span>Logout</span>
         </button>
       </div>
     </header>

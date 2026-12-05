@@ -5,7 +5,9 @@ from typing import Optional
 from fastapi import APIRouter, Body, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
+from app.core.auth import get_current_user
 from app.db.session import get_db
+from app.models.user import User
 from app.schemas.domain import (
     BugFindingRead,
     BugFindingUpdate,
@@ -29,9 +31,13 @@ router = APIRouter(tags=["Findings & Repairs"])
 
 @router.patch("/findings/{finding_id}", response_model=BugFindingRead)
 async def update_finding(
-    finding_id: int, payload: BugFindingUpdate, db: Session = Depends(get_db)
+    finding_id: int,
+    payload: BugFindingUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> BugFindingRead:
-    """Update a bug finding's status, severity, or description."""
+    """Update a bug finding's status, severity, or description after ownership check."""
+    DomainService.assert_finding_access(db, finding_id, current_user)
     return DomainService.serialize_finding(
         DomainService.update_finding(db, finding_id, payload)
     )
@@ -43,9 +49,13 @@ async def update_finding(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_repair(
-    finding_id: int, payload: RepairCreate, db: Session = Depends(get_db)
+    finding_id: int,
+    payload: RepairCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Create a repair record and initial repair_history entry for a bug finding."""
+    """Create a repair record and initial repair_history entry for an authorized finding."""
+    DomainService.assert_finding_access(db, finding_id, current_user)
     return RepairService.serialize_repair(DomainService.create_repair(db, finding_id, payload))
 
 
@@ -57,9 +67,11 @@ async def create_repair(
 async def generate_repair(
     payload: RepairGenerateRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Generate an AI-assisted code repair proposal for a persisted BugFinding."""
+    """Generate an AI-assisted code repair proposal for an authorized BugFinding."""
+    DomainService.assert_project_access(db, payload.project_id, current_user)
     gemini_repair = GeminiRepairService(request.app.state.settings)
     repair = await RepairService.generate_repair(
         db,
@@ -81,12 +93,17 @@ async def list_repairs(
     verification_status: Optional[str] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[RepairRead]:
-    """List code repair records with optional filters and pagination."""
+    """List code repair records accessible to the authenticated user."""
+    if project_id is not None:
+        DomainService.assert_project_access(db, project_id, current_user)
+    owner_filter = None if current_user.role == "admin" else current_user.id
     repairs = RepairService.list_repairs(
         db,
         project_id=project_id,
+        owner_id=owner_filter,
         file_id=file_id,
         finding_id=finding_id,
         approval_status=approval_status,
@@ -99,14 +116,25 @@ async def list_repairs(
 
 
 @router.get("/repairs/{repair_id}", response_model=RepairRead)
-async def get_repair(repair_id: int, db: Session = Depends(get_db)) -> RepairRead:
-    """Get full details and statuses for a single repair record."""
-    return RepairService.serialize_repair(DomainService.get_repair(db, repair_id))
+async def get_repair(
+    repair_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RepairRead:
+    """Get full details and statuses for a single authorized repair record."""
+    return RepairService.serialize_repair(
+        DomainService.assert_repair_access(db, repair_id, current_user)
+    )
 
 
 @router.get("/repairs/{repair_id}/preview", response_model=RepairPreviewResponse)
-async def preview_repair(repair_id: int, db: Session = Depends(get_db)) -> RepairPreviewResponse:
-    """Return original code, proposed code, and unified diff for a repair proposal."""
+async def preview_repair(
+    repair_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RepairPreviewResponse:
+    """Return original code, proposed code, and unified diff for an authorized repair."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     return RepairService.get_repair_preview(db, repair_id)
 
 
@@ -114,9 +142,11 @@ async def preview_repair(repair_id: int, db: Session = Depends(get_db)) -> Repai
 async def approve_repair(
     repair_id: int,
     payload: Optional[RepairDecisionRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Record explicit user approval for a repair proposal."""
+    """Record explicit user approval for an authorized repair proposal."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     repair = RepairService.approve_repair(db, repair_id, notes=payload.notes if payload else None)
     return RepairService.serialize_repair(repair)
 
@@ -125,9 +155,11 @@ async def approve_repair(
 async def reject_repair(
     repair_id: int,
     payload: Optional[RepairDecisionRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Reject a repair proposal without modifying any source files."""
+    """Reject an authorized repair proposal without modifying any source files."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     repair = RepairService.reject_repair(db, repair_id, notes=payload.notes if payload else None)
     return RepairService.serialize_repair(repair)
 
@@ -137,9 +169,11 @@ async def apply_repair(
     repair_id: int,
     payload: RepairApplyRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Atomically apply an explicitly approved repair after validating original SHA-256."""
+    """Atomically apply an explicitly approved repair after ownership & SHA-256 checks."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     repair = RepairService.apply_repair(
         db,
         repair_id,
@@ -154,9 +188,11 @@ async def apply_repair(
 async def verify_repair(
     repair_id: int,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepairVerifyResponse:
-    """Re-run deterministic static analysis on an applied repair and record verification outcome."""
+    """Re-run deterministic static analysis on an applied repair after ownership check."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     return RepairService.verify_repair(
         db,
         repair_id,
@@ -170,9 +206,11 @@ async def rollback_repair(
     repair_id: int,
     payload: RepairRollbackRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Safely restore the original file version if current disk content matches applied SHA-256."""
+    """Safely restore original file version after ownership and SHA-256 checks."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     repair = RepairService.rollback_repair(
         db,
         repair_id,
@@ -186,17 +224,24 @@ async def rollback_repair(
 
 @router.patch("/repairs/{repair_id}", response_model=RepairRead)
 async def update_repair(
-    repair_id: int, payload: RepairUpdate, db: Session = Depends(get_db)
+    repair_id: int,
+    payload: RepairUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> RepairRead:
-    """Update a repair record and append a repair_history entry on status change."""
+    """Update an authorized repair record and append a repair_history entry."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     return RepairService.serialize_repair(DomainService.update_repair(db, repair_id, payload))
 
 
 @router.get("/repairs/{repair_id}/history", response_model=list[RepairHistoryRead])
 async def list_repair_history(
-    repair_id: int, db: Session = Depends(get_db)
+    repair_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> list[RepairHistoryRead]:
-    """List audit history entries for a repair."""
+    """List audit history entries for an authorized repair."""
+    DomainService.assert_repair_access(db, repair_id, current_user)
     return [
         RepairHistoryRead.model_validate(h)
         for h in DomainService.list_repair_history(db, repair_id)

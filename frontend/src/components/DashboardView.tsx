@@ -269,14 +269,28 @@ export function DashboardView({
           ) : (
             <div className="kv-list">
               <div className="kv-item">
+                <span className="kv-label">Registered Users</span>
+                <span className="kv-value">{overview?.total_users ?? 0}</span>
+              </div>
+              <div className="kv-item">
                 <span className="kv-label">Registered Projects</span>
                 <span className="kv-value">{overview?.total_projects ?? projects.length}</span>
               </div>
               <div className="kv-item">
-                <span className="kv-label">Open Findings</span>
-                <span className="kv-value">{overview?.total_open_findings ?? 0}</span>
+                <span className="kv-label">Active Bugs</span>
+                <span className="kv-value">
+                  {overview?.active_bugs ?? overview?.total_open_findings ?? 0}
+                </span>
               </div>
-              {projects.slice(0, 2).map((p) => (
+              <div className="kv-item">
+                <span className="kv-label">Resolved Bugs</span>
+                <span className="kv-value">{overview?.resolved_bugs ?? 0}</span>
+              </div>
+              <div className="kv-item">
+                <span className="kv-label">Total Repairs</span>
+                <span className="kv-value">{overview?.total_repairs ?? 0}</span>
+              </div>
+              {projects.slice(0, 1).map((p) => (
                 <div key={p.id} className="kv-item">
                   <span className="kv-label">{p.language || 'Project'}</span>
                   <span className="kv-value">{p.name}</span>

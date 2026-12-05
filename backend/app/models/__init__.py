@@ -7,9 +7,11 @@ from app.models.project_file import ProjectFile
 from app.models.repair import Repair
 from app.models.repair_history import RepairHistory
 from app.models.system_metadata import SystemMetadata
+from app.models.user import User
 
 __all__ = [
     "SystemMetadata",
+    "User",
     "Project",
     "ProjectFile",
     "CodeAnalysis",

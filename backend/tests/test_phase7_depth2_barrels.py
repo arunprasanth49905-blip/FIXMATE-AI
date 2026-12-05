@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -200,11 +201,13 @@ def test_depth2_oversized_neighbor_partial_status(tmp_path: Path) -> None:
         app_env="test",
         database_url=f"sqlite:///{db_file.as_posix()}",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
         max_analysis_total_bytes=4096,
         max_file_size_bytes=1024,
     )
     app = create_app(settings)
     with TestClient(app) as client:
+        login_test_client(client)
         pid = client.post(
             "/api/v1/projects", json={"name": "d2-limit", "root_path": str(proj_dir)}
         ).json()["id"]

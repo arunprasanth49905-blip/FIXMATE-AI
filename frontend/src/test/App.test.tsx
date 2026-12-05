@@ -38,6 +38,7 @@ import type {
   RepairRead,
   RepairVerifyResponse,
   SystemInfoResponse,
+  UserRead,
 } from '../types/api';
 
 vi.mock('../api/client', async () => {
@@ -75,6 +76,13 @@ vi.mock('../api/client', async () => {
       verifyRepair: vi.fn(),
       rollbackRepair: vi.fn(),
       listRepairHistory: vi.fn(),
+      register: vi.fn(),
+      login: vi.fn(),
+      logout: vi.fn(),
+      getMe: vi.fn(),
+      getUserDashboard: vi.fn(),
+      listAdminUsers: vi.fn(),
+      updateAdminUserStatus: vi.fn(),
     },
   };
 });
@@ -132,9 +140,19 @@ const mockEmptyOverview: DashboardOverviewResponse = {
   recent_analyses: [],
 };
 
+const mockAdminUser: UserRead = {
+  id: 1,
+  full_name: 'System Administrator',
+  email: 'admin@fixmate.local',
+  role: 'admin',
+  is_active: true,
+  created_at: '2026-12-01T10:00:00Z',
+};
+
 describe('FIXMATE AI Dashboard', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(apiClient.getMe).mockResolvedValue(mockAdminUser);
   });
 
   it('renders dashboard with connected backend and empty states', async () => {
@@ -420,12 +438,14 @@ describe('FIXMATE AI Dashboard', () => {
     });
   });
 
-  it('navigates to History Coming Soon and implemented Settings modules accurately', async () => {
+  it('omits History and Soon badge from sidebar and navigates all 7 active modules accurately', async () => {
     vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
     vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
     vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
     vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
     vi.mocked(apiClient.listProjects).mockResolvedValue([]);
+    vi.mocked(apiClient.listAnalyses).mockResolvedValue([]);
+    vi.mocked(apiClient.listRepairs).mockResolvedValue([]);
 
     render(<App />);
 
@@ -433,12 +453,23 @@ describe('FIXMATE AI Dashboard', () => {
       expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
     });
 
-    await userEvent.click(screen.getByRole('button', { name: /history/i }));
-    expect(screen.getByText('Coming Soon — Phase 2')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /history/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/^soon$/i)).not.toBeInTheDocument();
 
-    const settingsBtn = screen.getByRole('button', { name: /^settings$/i });
-    expect(settingsBtn).not.toHaveTextContent(/soon/i);
-    await userEvent.click(settingsBtn);
+    for (const label of [
+      /^dashboard$/i,
+      /^projects$/i,
+      /^code analysis$/i,
+      /^bug detection$/i,
+      /^code repairs$/i,
+      /^analytics$/i,
+      /^settings$/i,
+    ]) {
+      const btn = screen.getByRole('button', { name: label });
+      expect(btn).toBeInTheDocument();
+      await userEvent.click(btn);
+    }
+
     expect(screen.getByText('Environment & API Configuration')).toBeInTheDocument();
     expect(screen.getByText('AI Security Policy')).toBeInTheDocument();
     expect(screen.queryByText('Coming Soon — Phase 2')).not.toBeInTheDocument();
@@ -1774,5 +1805,90 @@ describe('FIXMATE AI Dashboard', () => {
       expect(screen.getByTestId('analytics-activity-list')).not.toHaveTextContent('Analysis #11');
       expect(screen.getByTestId('analytics-project-count')).toHaveTextContent('proj-two');
     });
+  });
+
+  it('renders login and registration, routes admin vs user dashboards, and enforces UI isolation', async () => {
+    vi.mocked(apiClient.getMe).mockRejectedValueOnce(new ApiClientError('Authentication required', 401));
+    vi.mocked(apiClient.register).mockResolvedValue({
+      id: 2,
+      full_name: 'Alice Dev',
+      email: 'alice@example.com',
+      role: 'user',
+      is_active: true,
+      created_at: '2026-12-05T10:00:00Z',
+    });
+    vi.mocked(apiClient.login)
+      .mockRejectedValueOnce(new ApiClientError('Invalid email or password.', 401))
+      .mockResolvedValueOnce({
+        user: {
+          id: 2,
+          full_name: 'Alice Dev',
+          email: 'alice@example.com',
+          role: 'user',
+          is_active: true,
+          created_at: '2026-12-05T10:00:00Z',
+        },
+        expires_in: 3600,
+      });
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([]);
+    vi.mocked(apiClient.getUserDashboard).mockResolvedValue({
+      user: {
+        id: 2,
+        full_name: 'Alice Dev',
+        email: 'alice@example.com',
+        role: 'user',
+        is_active: true,
+        created_at: '2026-12-05T10:00:00Z',
+      },
+      total_projects: 1,
+      total_analyses: 2,
+      total_detected_issues: 3,
+      severity_counts: { critical: 1, high: 2, medium: 0, low: 0 },
+      total_repairs: 1,
+      pending_approvals: 1,
+      applied_repairs: 0,
+      verified_repairs: 0,
+      rolled_back_repairs: 0,
+      projects: [],
+      recent_analyses: [],
+      recent_repairs: [],
+    });
+    vi.mocked(apiClient.logout).mockResolvedValue(undefined);
+
+    render(<App />);
+    expect(await screen.findByText('Sign in to your workspace')).toBeInTheDocument();
+
+    // Switch to registration & register user
+    await userEvent.click(screen.getByRole('button', { name: /^register$/i }));
+    expect(screen.getByText('Create a developer account')).toBeInTheDocument();
+    await userEvent.type(screen.getByPlaceholderText('Alex Rivera'), 'Alice Dev');
+    await userEvent.type(screen.getByPlaceholderText('developer@example.com'), 'alice@example.com');
+    await userEvent.type(screen.getByPlaceholderText('Enter password'), 'Password123');
+    await userEvent.type(screen.getByPlaceholderText('Re-enter password'), 'Password123');
+    await userEvent.click(screen.getByRole('button', { name: /create account/i }));
+
+    expect(await screen.findByText(/Account created successfully/i)).toBeInTheDocument();
+
+    // Invalid login shows error
+    await userEvent.type(screen.getByPlaceholderText('developer@example.com'), 'alice@example.com');
+    await userEvent.type(screen.getByPlaceholderText('Enter password'), 'WrongPass1');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+    expect(await screen.findByText('Invalid email or password.')).toBeInTheDocument();
+
+    // Valid user login -> User Dashboard (no Gemini diagnostics, no User Management, no Settings)
+    await userEvent.clear(screen.getByPlaceholderText('Enter password'));
+    await userEvent.type(screen.getByPlaceholderText('Enter password'), 'Password123');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+
+    expect(await screen.findByTestId('user-dashboard')).toBeInTheDocument();
+    expect(screen.getByText('Welcome back, Alice Dev')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /test gemini connection/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /user management/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^settings$/i })).not.toBeInTheDocument();
+
+    // Logout returns to Login page
+    await userEvent.click(screen.getByRole('button', { name: /logout/i }));
+    expect(await screen.findByText('Sign in to your workspace')).toBeInTheDocument();
   });
 });

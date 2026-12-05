@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.core.exceptions import AppException
@@ -202,9 +203,11 @@ def test_phase6_preserves_gemini_fallback_and_phase4_repair_verify(tmp_path: Pat
         gemini_model="gemini-2.5-flash",
         cors_origins=["http://localhost:5173"],
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     app = create_app(settings)
     with TestClient(app) as client:
+        login_test_client(client)
         pid = client.post(
             "/api/v1/projects", json={"name": "p6-compat", "root_path": str(proj_dir)}
         ).json()["id"]

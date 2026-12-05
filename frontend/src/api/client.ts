@@ -1,7 +1,9 @@
 import type {
   AIStatusResponse,
   AITestResponse,
+  AdminUserRead,
   AnalyzeProjectRequest,
+  AuthSessionResponse,
   BugFindingRead,
   CodeAnalysisRead,
   DashboardOverviewResponse,
@@ -11,11 +13,13 @@ import type {
   FileUploadRequest,
   FileUploadResponse,
   HealthResponse,
+  LoginRequest,
   ManagedFileCreateRequest,
   ProjectCreate,
   ProjectFileRead,
   ProjectRead,
   ProjectUpdate,
+  RegisterRequest,
   RepairApplyRequest,
   RepairDecisionRequest,
   RepairGenerateRequest,
@@ -25,6 +29,8 @@ import type {
   RepairRollbackRequest,
   RepairVerifyResponse,
   SystemInfoResponse,
+  UserDashboardResponse,
+  UserRead,
 } from '../types/api';
 
 const DEFAULT_API_BASE_URL = 'http://localhost:8001/api/v1';
@@ -49,16 +55,29 @@ export function getApiBaseUrl(): string {
   return DEFAULT_API_BASE_URL;
 }
 
+function getCsrfCookie(): string {
+  if (typeof document === 'undefined') return '';
+  const match = document.cookie
+    .split(';')
+    .map((c) => c.trim())
+    .find((c) => c.startsWith('fixmate_csrf_token='));
+  return match ? decodeURIComponent(match.split('=')[1] ?? '') : '';
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBaseUrl()}${path}`;
   let response: Response;
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const csrf = !['GET', 'HEAD', 'OPTIONS'].includes(method) ? getCsrfCookie() : '';
 
   try {
     response = await fetch(url, {
       ...init,
+      credentials: 'include',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
+        ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
         ...(init?.headers ?? {}),
       },
     });
@@ -178,6 +197,14 @@ export const apiClient = {
     requestJson<BugFindingRead[]>(`/analyses/${analysisId}/findings`),
   listProjectFindings: (projectId: number): Promise<BugFindingRead[]> =>
     requestJson<BugFindingRead[]>(`/projects/${projectId}/findings`),
+  updateFinding: (
+    findingId: number,
+    payload: { status?: string; dismissal_reason?: string | null }
+  ): Promise<BugFindingRead> =>
+    requestJson<BugFindingRead>(`/findings/${findingId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
   generateRepair: (payload: RepairGenerateRequest): Promise<RepairRead> =>
     requestJson<RepairRead>('/repairs/generate', {
       method: 'POST',
@@ -231,4 +258,28 @@ export const apiClient = {
     }),
   listRepairHistory: (repairId: number): Promise<RepairHistoryRead[]> =>
     requestJson<RepairHistoryRead[]>(`/repairs/${repairId}/history`),
+  register: (payload: RegisterRequest): Promise<UserRead> =>
+    requestJson<UserRead>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  login: (payload: LoginRequest): Promise<AuthSessionResponse> =>
+    requestJson<AuthSessionResponse>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: (): Promise<void> =>
+    requestJson<void>('/auth/logout', { method: 'POST' }),
+  getMe: (): Promise<UserRead> => requestJson<UserRead>('/auth/me'),
+  getUserDashboard: (): Promise<UserDashboardResponse> =>
+    requestJson<UserDashboardResponse>('/users/me/dashboard'),
+  listAdminUsers: (q?: string): Promise<AdminUserRead[]> => {
+    const qs = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    return requestJson<AdminUserRead[]>(`/admin/users${qs}`);
+  },
+  updateAdminUserStatus: (userId: number, isActive: boolean): Promise<AdminUserRead> =>
+    requestJson<AdminUserRead>(`/admin/users/${userId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ is_active: isActive }),
+    }),
 };

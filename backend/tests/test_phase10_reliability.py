@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -94,11 +95,13 @@ def test_phase10_project_reliability_partial_parse_limits_and_repeat_stability(t
         database_url=f"sqlite:///{db_file.as_posix()}",
         gemini_api_key="",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
         max_file_size_bytes=524288,
         max_analysis_total_bytes=4194304,
     )
     app = create_app(settings)
     with TestClient(app) as client:
+        login_test_client(client)
         # 1. Empty project fails cleanly (never reported as clean success)
         pid_empty = client.post(
             "/api/v1/projects", json={"name": "empty", "root_path": str(p2_dir)}
@@ -141,11 +144,13 @@ def test_phase10_full_repair_lifecycle_compatibility(tmp_path: Path) -> None:
         gemini_api_key="AIzaFakePhase10RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     app = create_app(settings)
     orig_src = "async def ready() -> bool:\n    return True\nasync def run() -> int:\n    if not ready():\n        return 0\n    return 1\n"
     fixed_src = "async def ready() -> bool:\n    return True\nasync def run() -> int:\n    if not await ready():\n        return 0\n    return 1\n"
     with TestClient(app) as client:
+        login_test_client(client)
         pid = client.post(
             "/api/v1/projects", json={"name": "p10-repair", "root_path": str(proj_dir)}
         ).json()["id"]

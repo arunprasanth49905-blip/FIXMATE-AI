@@ -1,3 +1,5 @@
+export type UserRole = 'admin' | 'user';
+
 export type NavSectionId =
   | 'dashboard'
   | 'projects'
@@ -5,8 +7,63 @@ export type NavSectionId =
   | 'bug-detection'
   | 'code-repairs'
   | 'analytics'
-  | 'history'
+  | 'users'
   | 'settings';
+
+export interface UserRead {
+  id: number;
+  full_name: string;
+  email: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface RegisterRequest {
+  full_name: string;
+  email: string;
+  password: string;
+  confirm_password: string;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+  remember_me?: boolean;
+}
+
+export interface AuthSessionResponse {
+  user: UserRead;
+  expires_in: number;
+}
+
+export interface AdminUserRead extends UserRead {
+  project_count: number;
+}
+
+export type BugFindingStatus = 'open' | 'in_progress' | 'resolved' | 'reopened' | 'dismissed';
+
+export interface UserDashboardResponse {
+  user: UserRead;
+  total_projects: number;
+  total_analyses: number;
+  total_detected_issues: number;
+  active_bugs?: number;
+  resolved_bugs?: number;
+  in_progress_bugs?: number;
+  reopened_bugs?: number;
+  dismissed_bugs?: number;
+  severity_counts: Record<string, number>;
+  total_repairs: number;
+  pending_approvals: number;
+  applied_repairs: number;
+  verified_repairs: number;
+  rolled_back_repairs: number;
+  projects: ProjectRead[];
+  recent_analyses: CodeAnalysisRead[];
+  recent_repairs: RepairRead[];
+  recent_findings?: BugFindingRead[];
+}
 
 export interface NavItem {
   id: NavSectionId;
@@ -218,9 +275,12 @@ export interface BugFindingRead {
   line_start: number | null;
   line_end: number | null;
   column_number: number | null;
-  status: string;
+  status: BugFindingStatus | string;
+  dismissal_reason?: string | null;
   confidence: number | null;
   created_at: string;
+  updated_at?: string | null;
+  resolved_at?: string | null;
 }
 
 export interface RepairRead {
@@ -322,5 +382,8 @@ export interface DashboardOverviewResponse {
   total_analyses: number;
   total_open_findings: number;
   total_repairs: number;
+  total_users?: number;
+  active_bugs?: number;
+  resolved_bugs?: number;
   recent_analyses: CodeAnalysisRead[];
 }

@@ -259,7 +259,17 @@ export function CodeRepairsView({
     try {
       const res = await apiClient.verifyRepair(activeRepair.id);
       setVerifyResult(res);
-      setActionNotice(`Verification ${res.verification_status}: ${res.summary}`);
+      if (res.verification_status === 'passed') {
+        setActionNotice(
+          `Repair verified successfully. The bug has been marked as resolved. ${res.summary}`
+        );
+      } else if (res.verification_status === 'failed') {
+        setActionError(
+          `Repair verification failed. The finding remains unresolved. ${res.summary}`
+        );
+      } else {
+        setActionNotice(`Verification ${res.verification_status}: ${res.summary}`);
+      }
       await Promise.all([loadRepairs(), loadRepairDetail(activeRepair.id)]);
       setVerifyResult(res);
       onRepairMutated();

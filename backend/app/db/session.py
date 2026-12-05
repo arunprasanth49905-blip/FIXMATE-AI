@@ -2,16 +2,19 @@
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from fastapi import Request
-from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.core.logging import get_logger
 from app.db.base import Base
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
 
 logger = get_logger(__name__)
 
@@ -59,18 +62,58 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     )
 
 
-def init_db(engine: Engine, session_factory: sessionmaker[Session]) -> None:
-    """Safely initialize ORM tables without dropping or overwriting existing records."""
-    import app.models  # noqa: F401 - ensure all ORM models are registered on Base.metadata
-    from app.models.system_metadata import SystemMetadata
+_REQUIRED_TABLES = frozenset({
+    "system_metadata",
+    "users",
+    "projects",
+    "project_files",
+    "code_analyses",
+    "bug_findings",
+    "repairs",
+    "repair_history",
+})
 
-    Base.metadata.create_all(bind=engine)
+
+def init_db(
+    engine: Engine,
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Optional["Settings"] = None,
+    allow_create_all: Optional[bool] = None,
+) -> None:
+    """Verify Alembic-managed schema (or create isolated test schema) and bootstrap admin."""
+    import app.models  # noqa: F401 - ensure all ORM models are registered on Base.metadata
+    from app.core.config import get_settings
+    from app.models.system_metadata import SystemMetadata
+    from app.services.auth_service import AuthService
+
+    resolved_settings = settings or get_settings()
+    is_isolated_test_db = (
+        allow_create_all
+        if allow_create_all is not None
+        else (
+            resolved_settings.app_env.lower() == "test"
+            or str(engine.url) == "sqlite:///:memory:"
+        )
+    )
+
+    if is_isolated_test_db:
+        Base.metadata.create_all(bind=engine)
+    else:
+        existing_tables = set(inspect(engine).get_table_names())
+        missing = sorted(_REQUIRED_TABLES - existing_tables)
+        if missing:
+            raise RuntimeError(
+                "Database schema is not initialized (missing tables: "
+                f"{', '.join(missing)}). Run 'alembic upgrade head' before starting the backend."
+            )
 
     with session_factory() as session:
         existing = session.get(SystemMetadata, "schema_version")
         if existing is None:
-            session.add(SystemMetadata(key="schema_version", value="2"))
+            session.add(SystemMetadata(key="schema_version", value="3"))
             session.commit()
+        AuthService.ensure_bootstrap_admin(session, resolved_settings)
         logger.info("SQLAlchemy database initialized (engine=%s)", engine.url)
 
 

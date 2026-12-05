@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiClientError, apiClient } from './api/client';
+import { AdminUsersView } from './components/AdminUsersView';
 import { AnalyticsView } from './components/AnalyticsView';
+import { AuthViews } from './components/AuthViews';
 import { BugDetectionView } from './components/BugDetectionView';
 import { CodeAnalysisView } from './components/CodeAnalysisView';
 import { CodeRepairsView } from './components/CodeRepairsView';
@@ -10,6 +12,7 @@ import { ProjectsView } from './components/ProjectsView';
 import { SettingsView } from './components/SettingsView';
 import { NAV_ITEMS, Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { UserDashboardView } from './components/UserDashboardView';
 import type {
   AIStatusResponse,
   AITestResponse,
@@ -20,6 +23,7 @@ import type {
   ProjectRead,
   ProjectUpdate,
   SystemInfoResponse,
+  UserRead,
 } from './types/api';
 
 const COMING_SOON_DESCRIPTIONS: Record<string, string> = {
@@ -31,11 +35,11 @@ const COMING_SOON_DESCRIPTIONS: Record<string, string> = {
     'Automated defect localization, severity scoring, and root-cause diagnostics are scheduled for Phase 2.',
   'code-repairs':
     'Autonomous patch generation, diff review, and test-verified code repair are scheduled for Phase 2.',
-  history:
-    'Audit logs of past scans, applied patches, and rollback checkpoints are scheduled for Phase 2.',
 };
 
 export function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentUser, setCurrentUser] = useState<UserRead | null>(null);
   const [activeSection, setActiveSection] = useState<NavSectionId>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
@@ -59,28 +63,69 @@ export function App() {
   const [isTestingAI, setIsTestingAI] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<AITestResponse | null>(null);
   const [aiTestError, setAiTestError] = useState<string | null>(null);
+  const [userDashboardRefreshKey, setUserDashboardRefreshKey] = useState(0);
+  const [domainRefreshKey, setDomainRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .getMe()
+      .then((user) => {
+        if (active) setCurrentUser(user);
+      })
+      .catch(() => {
+        if (active) setCurrentUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const loadDashboardData = useCallback(async () => {
+    if (!currentUser) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      const [healthRes, infoRes, aiStatusRes, overviewRes, projectsRes] = await Promise.all([
-        apiClient.getHealth(),
-        apiClient.getSystemInfo(),
-        apiClient.getAIStatus(),
-        apiClient.getSystemOverview(),
-        apiClient.listProjects(),
-      ]);
-      setHealth(healthRes);
-      setSystemInfo(infoRes);
-      setAiStatus(aiStatusRes);
-      setOverview(overviewRes);
-      setProjects(projectsRes);
+      if (currentUser.role === 'admin') {
+        const [healthRes, infoRes, aiStatusRes, overviewRes, projectsRes] = await Promise.all([
+          apiClient.getHealth(),
+          apiClient.getSystemInfo(),
+          apiClient.getAIStatus(),
+          apiClient.getSystemOverview(),
+          apiClient.listProjects(),
+        ]);
+        setHealth(healthRes);
+        setSystemInfo(infoRes);
+        setAiStatus(aiStatusRes);
+        setOverview(overviewRes);
+        setProjects(projectsRes);
+      } else {
+        setUserDashboardRefreshKey((k) => k + 1);
+        const [healthRes, projectsRes] = await Promise.all([
+          apiClient.getHealth(),
+          apiClient.listProjects(),
+        ]);
+        setHealth(healthRes);
+        setSystemInfo(null);
+        setAiStatus(null);
+        setOverview(null);
+        setProjects(projectsRes);
+      }
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        setCurrentUser(null);
+        return;
+      }
       const message =
         err instanceof ApiClientError
           ? err.message
-          : 'Failed to load system diagnostics from backend.';
+          : 'Failed to load workspace data from backend.';
       setError(message);
       setHealth(null);
       setSystemInfo(null);
@@ -90,11 +135,31 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [currentUser]);
 
   useEffect(() => {
-    void loadDashboardData();
-  }, [loadDashboardData]);
+    if (currentUser) {
+      void loadDashboardData();
+    }
+  }, [currentUser, loadDashboardData]);
+
+  const handleLogout = async () => {
+    try {
+      await apiClient.logout();
+    } catch {
+      // Ignore network errors during logout cleanup
+    }
+    setCurrentUser(null);
+    setProjects([]);
+    setSelectedProjectId(null);
+    setSelectedAnalysisId(null);
+    setSelectedRepairId(null);
+    setOverview(null);
+    setSystemInfo(null);
+    setAiStatus(null);
+    setAiTestResult(null);
+    setActiveSection('dashboard');
+  };
 
   const handleTestGemini = async () => {
     setIsTestingAI(true);
@@ -157,10 +222,32 @@ export function App() {
     setActiveSection(nextSection);
   };
 
+  if (authChecking) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card">
+          <p className="auth-desc">Restoring FIXMATE AI session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthViews
+        onAuthenticated={(user) => {
+          setCurrentUser(user);
+          setActiveSection('dashboard');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       <Sidebar
         activeSection={activeSection}
+        userRole={currentUser.role}
         onSelectSection={handleNavigateSection}
         isOpen={mobileMenuOpen}
         onClose={() => setMobileMenuOpen(false)}
@@ -170,14 +257,16 @@ export function App() {
         <TopBar
           title={activeNav.label}
           backendStatus={backendStatus}
+          currentUser={currentUser}
           onRefresh={() => void loadDashboardData()}
           onNewAnalysis={() => handleNavigateSection('code-analysis')}
+          onLogout={() => void handleLogout()}
           onOpenMenu={() => setMobileMenuOpen(true)}
           isRefreshing={loading}
         />
 
         <main className="content-area">
-          {activeSection === 'dashboard' && (
+          {activeSection === 'dashboard' && currentUser.role === 'admin' && (
             <DashboardView
               loading={loading}
               error={error}
@@ -193,6 +282,19 @@ export function App() {
               onTestGemini={() => void handleTestGemini()}
               onNewAnalysis={() => setActiveSection('code-analysis')}
               onManageProjects={() => setActiveSection('projects')}
+            />
+          )}
+
+          {activeSection === 'dashboard' && currentUser.role === 'user' && (
+            <UserDashboardView
+              user={currentUser}
+              refreshTrigger={userDashboardRefreshKey}
+              onNewAnalysis={() => setActiveSection('code-analysis')}
+              onManageProjects={() => setActiveSection('projects')}
+              onOpenBugDetection={() => setActiveSection('bug-detection')}
+              onOpenRepairs={() => setActiveSection('code-repairs')}
+              onOpenAnalytics={() => setActiveSection('analytics')}
+              onUnauthorized={() => setCurrentUser(null)}
             />
           )}
 
@@ -235,7 +337,10 @@ export function App() {
                 setSelectedAnalysisId(analysisId);
                 setActiveSection('bug-detection');
               }}
-              onAnalysisCompleted={() => void loadDashboardData()}
+              onAnalysisCompleted={() => {
+                setDomainRefreshKey((k) => k + 1);
+                void loadDashboardData();
+              }}
             />
           )}
 
@@ -244,12 +349,18 @@ export function App() {
               projects={projects}
               selectedProjectId={selectedProjectId}
               selectedAnalysisId={selectedAnalysisId}
+              refreshTrigger={domainRefreshKey}
               onSelectProject={setSelectedProjectId}
               onClearAnalysisFilter={() => setSelectedAnalysisId(null)}
               onRepairGenerated={(repair) => {
                 setSelectedProjectId(repair.project_id);
                 setSelectedRepairId(repair.id);
+                setDomainRefreshKey((k) => k + 1);
                 setActiveSection('code-repairs');
+              }}
+              onFindingMutated={() => {
+                setDomainRefreshKey((k) => k + 1);
+                void loadDashboardData();
               }}
             />
           )}
@@ -267,7 +378,10 @@ export function App() {
                 setExternalEditorTarget({ projectId, fileId });
                 setActiveSection('projects');
               }}
-              onRepairMutated={() => void loadDashboardData()}
+              onRepairMutated={() => {
+                setDomainRefreshKey((k) => k + 1);
+                void loadDashboardData();
+              }}
             />
           )}
 
@@ -276,11 +390,14 @@ export function App() {
               projects={projects}
               selectedProjectId={selectedProjectId}
               overview={overview}
+              refreshTrigger={domainRefreshKey}
               onSelectProject={setSelectedProjectId}
             />
           )}
 
-          {activeSection === 'settings' && (
+          {activeSection === 'users' && currentUser.role === 'admin' && <AdminUsersView />}
+
+          {activeSection === 'settings' && currentUser.role === 'admin' && (
             <SettingsView systemInfo={systemInfo} aiStatus={aiStatus} />
           )}
 
@@ -290,6 +407,7 @@ export function App() {
             activeSection !== 'bug-detection' &&
             activeSection !== 'code-repairs' &&
             activeSection !== 'analytics' &&
+            activeSection !== 'users' &&
             activeSection !== 'settings' && (
             <ComingSoonView
               moduleName={activeNav.label}

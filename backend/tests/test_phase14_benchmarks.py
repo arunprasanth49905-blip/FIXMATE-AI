@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -402,11 +403,13 @@ def test_phase14_benchmarks_performance_and_repair_compat(tmp_path: Path) -> Non
         gemini_api_key="AIzaFakePhase14RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     be_src = "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/api/ping')\ndef ping(): return {'ok': True}\n"
     fe_orig = "export const ping = () => fetch('/api/ping', { method: 'POST' });\n"
     fe_fixed = "export const ping = () => fetch('/api/ping');\n"
     with TestClient(create_app(settings)) as client:
+        login_test_client(client)
         pid = client.post("/api/v1/projects", json={"name": "p14", "root_path": str(proj_dir)}).json()["id"]
         client.post(f"/api/v1/projects/{pid}/files/create", json={"relative_path": "backend/app.py", "content": be_src})
         fe_created = client.post(f"/api/v1/projects/{pid}/files/create", json={"relative_path": "frontend/api.ts", "content": fe_orig}).json()

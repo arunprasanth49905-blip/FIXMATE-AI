@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -103,11 +104,13 @@ def test_phase11_repair_compatibility_with_py016_finding(tmp_path: Path) -> None
         gemini_api_key="AIzaFakePhase11RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     app = create_app(settings)
     orig_src = "def f(x: int) -> int:\n    x = x\n    return x\n"
     fixed_src = "def f(x: int) -> int:\n    return x\n"
     with TestClient(app) as client:
+        login_test_client(client)
         pid = client.post(
             "/api/v1/projects", json={"name": "p11-repair", "root_path": str(proj_dir)}
         ).json()["id"]

@@ -31,7 +31,7 @@ def test_engine_initialization_and_health(tmp_path: Path) -> None:
     db_file = tmp_path / "engine_test.db"
     engine = create_db_engine(str(db_file))
     factory = create_session_factory(engine)
-    init_db(engine, factory)
+    init_db(engine, factory, allow_create_all=True)
 
     health = check_db_health(engine)
     assert health["status"] == "connected"
@@ -54,7 +54,7 @@ def test_session_rollback_and_foreign_keys(tmp_path: Path) -> None:
     db_file = tmp_path / "fk_test.db"
     engine = create_db_engine(str(db_file))
     factory = create_session_factory(engine)
-    init_db(engine, factory)
+    init_db(engine, factory, allow_create_all=True)
 
     with factory() as session:
         fk_enabled = session.execute(text("PRAGMA foreign_keys")).scalar()
@@ -74,7 +74,7 @@ def test_models_relationships_and_unique_constraints(tmp_path: Path) -> None:
     db_file = tmp_path / "rel_test.db"
     engine = create_db_engine(str(db_file))
     factory = create_session_factory(engine)
-    init_db(engine, factory)
+    init_db(engine, factory, allow_create_all=True)
 
     with factory() as session:
         project = Project(name="core-app", root_path="D:/repos/core-app", language="Python")

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -260,8 +261,10 @@ def test_phase17_repair_lifecycle_detect_to_rollback(tmp_path: Path) -> None:
         gemini_api_key="AIzaFakePhase17RepairKey1234567890",
         gemini_model="gemini-2.5-flash",
         allowed_workspace_roots=[str(ws)],
+        admin_password=TEST_ADMIN_PASSWORD,
     )
     with TestClient(create_app(settings)) as client:
+        login_test_client(client)
         pid = client.post("/api/v1/projects", json={"name": "p17", "root_path": str(proj_dir)}).json()["id"]
         created = client.post(
             f"/api/v1/projects/{pid}/files/create",

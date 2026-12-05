@@ -3,6 +3,7 @@
 from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
+from tests.conftest import TEST_ADMIN_PASSWORD, login_test_client
 
 from app.core.config import Settings
 from app.main import create_app
@@ -97,6 +98,7 @@ async def test_gemini_network_error_handling(configured_settings: Settings) -> N
 def test_gemini_test_endpoint_success_and_no_secret_leak(configured_settings: Settings) -> None:
     app = create_app(configured_settings)
     with TestClient(app) as client:
+        login_test_client(client)
         with patch.object(app.state.gemini_service, "_execute_sync_test", return_value="OK"):
             response = client.post("/api/v1/system/ai-test")
 

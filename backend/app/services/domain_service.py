@@ -19,11 +19,14 @@ from app.models.project import Project
 from app.models.project_file import ProjectFile
 from app.models.repair import Repair
 from app.models.repair_history import RepairHistory
+from app.models.user import User
+from app.schemas.auth import UserDashboardResponse, UserRead
 from app.schemas.domain import (
     BugFindingCreate,
     BugFindingRead,
     BugFindingUpdate,
     CodeAnalysisCreate,
+    CodeAnalysisRead,
     CodeAnalysisUpdate,
     DashboardOverviewResponse,
     FileContentResponse,
@@ -69,7 +72,17 @@ class DomainService:
         db: Session,
         payload: ProjectCreate,
         path_security: Optional[PathSecurityService] = None,
+        owner_id: Optional[int] = None,
     ) -> Project:
+        if owner_id is None:
+            admin = db.scalar(select(User).where(User.role == "admin"))
+            if admin is None:
+                raise AppException(
+                    message="Authenticated project owner is required.",
+                    code="OWNER_REQUIRED",
+                    status_code=401,
+                )
+            owner_id = admin.id
         raw_root = payload.root_path.strip() if payload.root_path else ""
         created_managed_dir: Optional[Path] = None
         if raw_root:
@@ -90,6 +103,7 @@ class DomainService:
             root_path_value = str(canonical_root)
 
         project = Project(
+            owner_id=owner_id,
             name=payload.name.strip(),
             root_path=root_path_value,
             repository_url=payload.repository_url.strip() if payload.repository_url else None,
@@ -133,8 +147,10 @@ class DomainService:
         )
 
     @staticmethod
-    def list_projects_with_counts(db: Session) -> list[ProjectRead]:
-        projects = DomainService.list_projects(db)
+    def list_projects_with_counts(
+        db: Session, *, owner_id: Optional[int] = None
+    ) -> list[ProjectRead]:
+        projects = DomainService.list_projects(db, owner_id=owner_id)
         counts_rows = db.execute(
             select(ProjectFile.project_id, func.count())
             .where(ProjectFile.status == "active")
@@ -158,8 +174,11 @@ class DomainService:
         ]
 
     @staticmethod
-    def list_projects(db: Session) -> list[Project]:
-        stmt = select(Project).order_by(Project.created_at.desc(), Project.id.desc())
+    def list_projects(db: Session, *, owner_id: Optional[int] = None) -> list[Project]:
+        stmt = select(Project)
+        if owner_id is not None:
+            stmt = stmt.where(Project.owner_id == owner_id)
+        stmt = stmt.order_by(Project.created_at.desc(), Project.id.desc())
         return list(db.scalars(stmt).all())
 
     @staticmethod
@@ -172,6 +191,52 @@ class DomainService:
                 status_code=404,
             )
         return project
+
+    @staticmethod
+    def assert_project_access(db: Session, project_id: int, current_user: User) -> Project:
+        project = DomainService.get_project(db, project_id)
+        if current_user.role != "admin" and project.owner_id != current_user.id:
+            raise AppException(
+                message="You do not have permission to access this project.",
+                code="FORBIDDEN",
+                status_code=403,
+            )
+        return project
+
+    @staticmethod
+    def assert_analysis_access(
+        db: Session, analysis_id: int, current_user: User
+    ) -> CodeAnalysis:
+        analysis = DomainService.get_analysis(db, analysis_id)
+        DomainService.assert_project_access(db, analysis.project_id, current_user)
+        return analysis
+
+    @staticmethod
+    def assert_finding_access(
+        db: Session, finding_id: int, current_user: User
+    ) -> BugFinding:
+        finding = DomainService.get_finding(db, finding_id)
+        analysis = DomainService.get_analysis(db, finding.analysis_id)
+        DomainService.assert_project_access(db, analysis.project_id, current_user)
+        return finding
+
+    @staticmethod
+    def assert_repair_access(db: Session, repair_id: int, current_user: User) -> Repair:
+        repair = DomainService.get_repair(db, repair_id)
+        project_id = repair.project_id
+        if project_id is None and repair.bug_finding is not None:
+            analysis = DomainService.get_analysis(db, repair.bug_finding.analysis_id)
+            project_id = analysis.project_id
+        if project_id is None:
+            if current_user.role != "admin":
+                raise AppException(
+                    message="You do not have permission to access this repair.",
+                    code="FORBIDDEN",
+                    status_code=403,
+                )
+            return repair
+        DomainService.assert_project_access(db, project_id, current_user)
+        return repair
 
     @staticmethod
     def update_project(db: Session, project_id: int, payload: ProjectUpdate) -> Project:
@@ -568,8 +633,13 @@ class DomainService:
         db: Session,
         project_id: Optional[int] = None,
         only_with_findings: bool = False,
+        owner_id: Optional[int] = None,
     ) -> list[CodeAnalysis]:
         stmt = select(CodeAnalysis)
+        if owner_id is not None:
+            stmt = stmt.join(Project, CodeAnalysis.project_id == Project.id).where(
+                Project.owner_id == owner_id
+            )
         if project_id is not None:
             stmt = stmt.where(CodeAnalysis.project_id == project_id)
         stmt = stmt.order_by(CodeAnalysis.created_at.desc(), CodeAnalysis.id.desc())
@@ -685,8 +755,11 @@ class DomainService:
             line_end=finding.line_end,
             column_number=finding.column_number,
             status=finding.status,
+            dismissal_reason=finding.dismissal_reason,
             confidence=finding.confidence,
             created_at=finding.created_at,
+            updated_at=finding.updated_at,
+            resolved_at=finding.resolved_at,
         )
 
     @staticmethod
@@ -726,12 +799,21 @@ class DomainService:
         db: Session, finding_id: int, payload: BugFindingUpdate
     ) -> BugFinding:
         finding = DomainService.get_finding(db, finding_id)
+        now = datetime.now(timezone.utc)
         if payload.status is not None:
             finding.status = payload.status
+            if payload.status == "resolved":
+                if finding.resolved_at is None:
+                    finding.resolved_at = now
+            else:
+                finding.resolved_at = None
         if payload.severity is not None:
             finding.severity = payload.severity
         if payload.description is not None:
             finding.description = payload.description
+        if payload.dismissal_reason is not None:
+            finding.dismissal_reason = payload.dismissal_reason.strip() or None
+        finding.updated_at = now
         _commit_or_raise(db)
         db.refresh(finding)
         return finding
@@ -816,14 +898,31 @@ class DomainService:
 
     @staticmethod
     def get_dashboard_overview(db: Session) -> DashboardOverviewResponse:
+        active_statuses = ("open", "in_progress", "reopened")
+        total_users = db.scalar(select(func.count()).select_from(User)) or 0
         total_projects = db.scalar(select(func.count()).select_from(Project)) or 0
         total_analyses = db.scalar(select(func.count()).select_from(CodeAnalysis)) or 0
-        total_open_findings = (
-            db.scalar(
-                select(func.count()).select_from(BugFinding).where(BugFinding.status == "open")
-            )
-            or 0
+        all_findings = list(
+            db.scalars(
+                select(BugFinding).order_by(BugFinding.id.desc())
+            ).all()
         )
+        seen_keys: set[tuple[object, ...]] = set()
+        active_bugs = 0
+        resolved_bugs = 0
+        for f in all_findings:
+            dedup_key = (
+                ("file", f.project_file_id, (f.rule_id or "").strip(), f.title.strip())
+                if f.project_file_id is not None
+                else ("id", f.id)
+            )
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            if f.status in active_statuses:
+                active_bugs += 1
+            elif f.status == "resolved":
+                resolved_bugs += 1
         total_repairs = db.scalar(select(func.count()).select_from(Repair)) or 0
         recent = list(
             db.scalars(
@@ -835,7 +934,128 @@ class DomainService:
         return DashboardOverviewResponse(
             total_projects=total_projects,
             total_analyses=total_analyses,
-            total_open_findings=total_open_findings,
+            total_open_findings=active_bugs,
             total_repairs=total_repairs,
+            total_users=total_users,
+            active_bugs=active_bugs,
+            resolved_bugs=resolved_bugs,
             recent_analyses=recent,
+        )
+
+    @staticmethod
+    def get_user_dashboard(db: Session, current_user: User) -> UserDashboardResponse:
+        from app.services.repair_service import RepairService
+
+        my_projects = DomainService.list_projects_with_counts(db, owner_id=current_user.id)
+        my_project_ids = [p.id for p in my_projects]
+
+        if not my_project_ids:
+            return UserDashboardResponse(
+                user=UserRead.model_validate(current_user),
+                total_projects=0,
+                total_analyses=0,
+                total_detected_issues=0,
+                active_bugs=0,
+                resolved_bugs=0,
+                in_progress_bugs=0,
+                reopened_bugs=0,
+                dismissed_bugs=0,
+                severity_counts={"critical": 0, "high": 0, "medium": 0, "low": 0},
+                total_repairs=0,
+                pending_approvals=0,
+                applied_repairs=0,
+                verified_repairs=0,
+                rolled_back_repairs=0,
+                projects=[],
+                recent_analyses=[],
+                recent_repairs=[],
+                recent_findings=[],
+            )
+
+        my_analyses = DomainService.list_analyses(db, owner_id=current_user.id)
+        ana_ids = [a.id for a in my_analyses]
+
+        active_statuses = ("open", "in_progress", "reopened")
+        sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        total_issues = 0
+        active_bugs = 0
+        resolved_bugs = 0
+        in_progress_bugs = 0
+        reopened_bugs = 0
+        dismissed_bugs = 0
+        recent_findings_list: list[BugFindingRead] = []
+
+        if ana_ids:
+            all_findings = list(
+                db.scalars(
+                    select(BugFinding)
+                    .where(BugFinding.analysis_id.in_(ana_ids))
+                    .order_by(BugFinding.id.desc())
+                ).all()
+            )
+            seen_keys: set[tuple[object, ...]] = set()
+            unique_findings: list[BugFinding] = []
+            for f in all_findings:
+                dedup_key = (
+                    ("file", f.project_file_id, (f.rule_id or "").strip(), f.title.strip())
+                    if f.project_file_id is not None
+                    else ("id", f.id)
+                )
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                unique_findings.append(f)
+
+            for f in unique_findings:
+                total_issues += 1
+                if f.status in active_statuses:
+                    active_bugs += 1
+                    sev_key = (f.severity or "medium").lower()
+                    sev_counts[sev_key] = sev_counts.get(sev_key, 0) + 1
+                    if f.status == "in_progress":
+                        in_progress_bugs += 1
+                    elif f.status == "reopened":
+                        reopened_bugs += 1
+                elif f.status == "resolved":
+                    resolved_bugs += 1
+                elif f.status == "dismissed":
+                    dismissed_bugs += 1
+
+            unique_findings.sort(key=lambda item: (item.updated_at or item.created_at, item.id), reverse=True)
+            recent_findings_list = [
+                DomainService.serialize_finding(f) for f in unique_findings[:8]
+            ]
+
+        my_repairs = list(
+            db.scalars(
+                select(Repair)
+                .where(Repair.project_id.in_(my_project_ids))
+                .order_by(Repair.created_at.desc(), Repair.id.desc())
+            ).all()
+        )
+        pending = sum(1 for r in my_repairs if r.approval_status == "awaiting_approval")
+        applied = sum(1 for r in my_repairs if r.application_status == "applied")
+        verified = sum(1 for r in my_repairs if r.verification_status == "passed")
+        rolled_back = sum(1 for r in my_repairs if r.application_status == "rolled_back")
+
+        return UserDashboardResponse(
+            user=UserRead.model_validate(current_user),
+            total_projects=len(my_projects),
+            total_analyses=len(my_analyses),
+            total_detected_issues=total_issues,
+            active_bugs=active_bugs,
+            resolved_bugs=resolved_bugs,
+            in_progress_bugs=in_progress_bugs,
+            reopened_bugs=reopened_bugs,
+            dismissed_bugs=dismissed_bugs,
+            severity_counts=sev_counts,
+            total_repairs=len(my_repairs),
+            pending_approvals=pending,
+            applied_repairs=applied,
+            verified_repairs=verified,
+            rolled_back_repairs=rolled_back,
+            projects=my_projects,
+            recent_analyses=[CodeAnalysisRead.model_validate(a) for a in my_analyses[:6]],
+            recent_repairs=[RepairService.serialize_repair(r) for r in my_repairs[:6]],
+            recent_findings=recent_findings_list,
         )

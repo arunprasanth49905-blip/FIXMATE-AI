@@ -19,7 +19,15 @@ from app.services.path_security import PathSecurityService
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
-    secrets = [resolved_settings.gemini_api_key] if resolved_settings.gemini_api_key else []
+    secrets = [
+        s
+        for s in (
+            resolved_settings.gemini_api_key,
+            resolved_settings.jwt_secret_key,
+            resolved_settings.admin_password,
+        )
+        if s
+    ]
     setup_logging(resolved_settings.log_level, secrets=secrets)
     logger = get_logger(__name__)
 
@@ -29,8 +37,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app_instance: FastAPI) -> AsyncIterator[None]:
+        _ = resolved_settings.resolved_jwt_secret
         path_security.ensure_default_workspace()
-        init_db(engine, session_factory)
+        init_db(engine, session_factory, settings=resolved_settings)
         logger.info(
             "%s v%s (%s) started | Gemini configured=%s | model=%s",
             resolved_settings.app_name,

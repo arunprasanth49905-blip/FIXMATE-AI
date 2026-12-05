@@ -85,8 +85,17 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled exception on %s", request.url.path)
+        headers: dict[str, str] = {}
+        origin = request.headers.get("origin")
+        settings = getattr(request.app.state, "settings", None)
+        cors_origins = getattr(settings, "cors_origins", []) if settings is not None else []
+        if origin and origin in cors_origins:
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
         return JSONResponse(
             status_code=500,
+            headers=headers,
             content=_build_error_payload(
                 "INTERNAL_SERVER_ERROR",
                 "An unexpected internal error occurred.",

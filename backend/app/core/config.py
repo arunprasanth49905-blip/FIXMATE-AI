@@ -3,6 +3,7 @@
 import json
 from functools import lru_cache
 from pathlib import Path
+import secrets
 from typing import List
 
 from pydantic import Field, field_validator
@@ -10,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 PROJECT_ROOT_DIR = BACKEND_DIR.parent
+_EPHEMERAL_DEV_JWT_SECRET = secrets.token_urlsafe(32)
 
 
 class Settings(BaseSettings):
@@ -53,6 +55,26 @@ class Settings(BaseSettings):
     )
     gemini_max_prompt_chars: int = Field(default=24000, ge=1000, le=100000)
     gemini_max_output_tokens: int = Field(default=2048, ge=128, le=8192)
+
+    # Authentication, JWT & Single-Admin Bootstrap
+    jwt_secret_key: str = Field(default="", repr=False)
+    jwt_algorithm: str = Field(default="HS256")
+    jwt_access_token_expire_minutes: int = Field(default=60, ge=5, le=1440)
+    auth_cookie_name: str = Field(default="fixmate_access_token")
+    csrf_cookie_name: str = Field(default="fixmate_csrf_token")
+    admin_email: str = Field(default="admin@fixmate.local")
+    admin_password: str = Field(default="", repr=False)
+    admin_full_name: str = Field(default="System Administrator")
+    auth_rate_limit_max_attempts: int = Field(default=10, ge=1, le=1000)
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+
+    @property
+    def resolved_jwt_secret(self) -> str:
+        if self.jwt_secret_key and self.jwt_secret_key.strip():
+            return self.jwt_secret_key.strip()
+        if self.app_env.lower() == "production":
+            raise RuntimeError("JWT_SECRET_KEY must be configured in production.")
+        return _EPHEMERAL_DEV_JWT_SECRET
 
     @field_validator("cors_origins", mode="before")
     @classmethod

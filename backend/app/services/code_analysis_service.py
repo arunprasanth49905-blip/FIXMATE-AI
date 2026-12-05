@@ -350,7 +350,48 @@ class CodeAnalysisService:
             for pf in target_files:
                 if pf.id in findings_by_file_id:
                     pf.last_analyzed_at = completed_at
-                    for item in findings_by_file_id[pf.id]:
+                    detected_items = findings_by_file_id[pf.id]
+                    prior_findings = list(
+                        db.scalars(
+                            select(BugFinding).where(
+                                BugFinding.project_file_id == pf.id,
+                                BugFinding.analysis_id != analysis.id,
+                            )
+                        ).all()
+                    )
+
+                    detected_keys = {
+                        ((item.rule_id or "").strip(), item.title.strip())
+                        for item in detected_items
+                    }
+
+                    prior_by_key: dict[tuple[str, str], list[BugFinding]] = {}
+                    for prior in prior_findings:
+                        if (
+                            prior.status == "dismissed"
+                            and prior.dismissal_reason == "Superseded by newer analysis"
+                        ):
+                            continue
+                        key = ((prior.rule_id or "").strip(), prior.title.strip())
+                        prior_by_key.setdefault(key, []).append(prior)
+
+                        # Reconcile prior active findings no longer present in source code
+                        if (
+                            key not in detected_keys
+                            and prior.status in ("open", "in_progress", "reopened")
+                        ):
+                            prior.status = "resolved"
+                            prior.resolved_at = completed_at
+                            prior.updated_at = completed_at
+
+                    for item in detected_items:
+                        key = ((item.rule_id or "").strip(), item.title.strip())
+                        matched_priors = prior_by_key.get(key, [])
+                        was_resolved_or_reopened = any(
+                            p.status in ("resolved", "reopened") for p in matched_priors
+                        )
+                        new_status = "reopened" if was_resolved_or_reopened else "open"
+
                         db.add(
                             BugFinding(
                                 analysis_id=analysis.id,
@@ -366,7 +407,9 @@ class CodeAnalysisService:
                                 line_end=item.line_end,
                                 column_number=item.column_number,
                                 confidence=item.confidence,
-                                status="open",
+                                status=new_status,
+                                created_at=completed_at,
+                                updated_at=completed_at,
                             )
                         )
 

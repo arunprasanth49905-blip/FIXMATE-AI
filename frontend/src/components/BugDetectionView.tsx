@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Bug, Loader2, RefreshCw, Search, Wrench } from 'lucide-react';
+import {
+  AlertCircle,
+  Bug,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Wrench,
+  XCircle,
+} from 'lucide-react';
 import { ApiClientError, apiClient } from '../api/client';
 import type { BugFindingRead, ProjectRead, RepairRead } from '../types/api';
 
@@ -7,10 +17,23 @@ interface BugDetectionViewProps {
   projects: ProjectRead[];
   selectedProjectId: number | null;
   selectedAnalysisId: number | null;
+  refreshTrigger?: number;
   onSelectProject: (projectId: number | null) => void;
   onClearAnalysisFilter: () => void;
   onRepairGenerated?: (repair: RepairRead) => void;
+  onFindingMutated?: () => void;
 }
+
+const ACTIVE_STATUSES = new Set(['open', 'in_progress', 'reopened']);
+
+const STATUS_FILTER_OPTIONS = [
+  { id: 'all', label: 'All' },
+  { id: 'open', label: 'Open' },
+  { id: 'in_progress', label: 'In Progress' },
+  { id: 'resolved', label: 'Resolved' },
+  { id: 'reopened', label: 'Reopened' },
+  { id: 'dismissed', label: 'Dismissed' },
+] as const;
 
 const SEVERITY_BADGE_CLASS: Record<string, string> = {
   critical: 'danger',
@@ -20,20 +43,50 @@ const SEVERITY_BADGE_CLASS: Record<string, string> = {
   informational: '',
 };
 
+const STATUS_META: Record<string, { label: string; badgeClass: string }> = {
+  open: { label: 'Open', badgeClass: 'finding-status-open' },
+  in_progress: { label: 'In Progress', badgeClass: 'finding-status-in-progress' },
+  resolved: { label: 'Resolved', badgeClass: 'finding-status-resolved' },
+  reopened: { label: 'Reopened', badgeClass: 'finding-status-reopened' },
+  dismissed: { label: 'Dismissed', badgeClass: 'finding-status-dismissed' },
+};
+
+function formatFindingTimestamp(iso: string | null | undefined): string {
+  if (!iso) return 'Unknown';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return 'Unknown';
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getStatusMeta(status: string) {
+  const key = status.toLowerCase();
+  return STATUS_META[key] ?? { label: status, badgeClass: 'finding-status-dismissed' };
+}
+
 export function BugDetectionView({
   projects,
   selectedProjectId,
   selectedAnalysisId,
+  refreshTrigger = 0,
   onSelectProject,
   onClearAnalysisFilter,
   onRepairGenerated,
+  onFindingMutated,
 }: BugDetectionViewProps) {
   const [findings, setFindings] = useState<BugFindingRead[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [generatingFindingId, setGeneratingFindingId] = useState<number | null>(null);
+  const [updatingFindingId, setUpdatingFindingId] = useState<number | null>(null);
   const [repairGenError, setRepairGenError] = useState<string | null>(null);
+  const [dismissReason, setDismissReason] = useState<string>('');
 
+  const [statusFilter, setStatusFilter] = useState<string>('all');
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [fileFilter, setFileFilter] = useState<string>('all');
@@ -52,8 +105,6 @@ export function BugDetectionView({
     }
     setLoading(true);
     setError(null);
-    setFindings([]);
-    setActiveFindingId(null);
     try {
       const data =
         selectedAnalysisId !== null
@@ -61,7 +112,9 @@ export function BugDetectionView({
           : await apiClient.listProjectFindings(activeProjectId!);
       if (requestId !== loadRequestIdRef.current) return;
       setFindings(data);
-      setActiveFindingId(data[0]?.id ?? null);
+      setActiveFindingId((prev) =>
+        prev && data.some((d) => d.id === prev) ? prev : data[0]?.id ?? null
+      );
     } catch (err) {
       if (requestId !== loadRequestIdRef.current) return;
       setError(err instanceof ApiClientError ? err.message : 'Failed to load bug findings.');
@@ -74,6 +127,7 @@ export function BugDetectionView({
   }, [activeProjectId, selectedAnalysisId]);
 
   useEffect(() => {
+    setStatusFilter('all');
     setFileFilter('all');
     setSeverityFilter('all');
     setLanguageFilter('all');
@@ -82,45 +136,91 @@ export function BugDetectionView({
 
   useEffect(() => {
     void loadFindings();
-  }, [loadFindings]);
+  }, [loadFindings, refreshTrigger]);
+
+  // Keep latest finding state per unique bug in project-level view; keep exact snapshot in analysis view
+  const visibleBaseFindings = useMemo(() => {
+    if (selectedAnalysisId !== null) return findings;
+    const seen = new Set<string>();
+    const deduped: BugFindingRead[] = [];
+    for (const f of findings) {
+      if (f.status === 'dismissed' && f.dismissal_reason === 'Superseded by newer analysis') {
+        continue;
+      }
+      const key =
+        f.project_file_id !== null
+          ? `file:${f.project_file_id}:${(f.rule_id ?? '').trim()}:${f.title.trim()}`
+          : `id:${f.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(f);
+    }
+    return deduped;
+  }, [findings, selectedAnalysisId]);
 
   const counts = useMemo(() => {
     const summary = {
-      total: findings.length,
+      total: visibleBaseFindings.length,
+      active: 0,
+      resolved: 0,
       critical: 0,
       high: 0,
       medium: 0,
       low: 0,
       informational: 0,
+      byStatus: {
+        all: visibleBaseFindings.length,
+        open: 0,
+        in_progress: 0,
+        resolved: 0,
+        reopened: 0,
+        dismissed: 0,
+      } as Record<string, number>,
     };
-    for (const f of findings) {
-      const sev = f.severity.toLowerCase();
-      if (sev in summary && sev !== 'total') {
-        summary[sev as keyof Omit<typeof summary, 'total'>] += 1;
+
+    for (const f of visibleBaseFindings) {
+      const status = f.status.toLowerCase();
+      summary.byStatus[status] = (summary.byStatus[status] ?? 0) + 1;
+      if (status === 'resolved') {
+        summary.resolved += 1;
+      }
+      if (ACTIVE_STATUSES.has(status)) {
+        summary.active += 1;
+        const sev = f.severity.toLowerCase();
+        if (sev === 'critical') summary.critical += 1;
+        else if (sev === 'high') summary.high += 1;
+        else if (sev === 'medium') summary.medium += 1;
+        else if (sev === 'low') summary.low += 1;
+        else if (sev === 'informational') summary.informational += 1;
       }
     }
     return summary;
-  }, [findings]);
+  }, [visibleBaseFindings]);
 
   const availableLanguages = useMemo(
     () =>
       Array.from(
-        new Set(findings.map((f) => f.language).filter((l): l is string => Boolean(l)))
+        new Set(visibleBaseFindings.map((f) => f.language).filter((l): l is string => Boolean(l)))
       ).sort(),
-    [findings]
+    [visibleBaseFindings]
   );
 
   const availableFiles = useMemo(
     () =>
       Array.from(
-        new Set(findings.map((f) => f.relative_path).filter((p): p is string => Boolean(p)))
+        new Set(
+          visibleBaseFindings.map((f) => f.relative_path).filter((p): p is string => Boolean(p))
+        )
       ).sort(),
-    [findings]
+    [visibleBaseFindings]
   );
 
   const filteredFindings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return findings.filter((f) => {
+    return visibleBaseFindings.filter((f) => {
+      if (statusFilter !== 'all' && f.status.toLowerCase() !== statusFilter) {
+        return false;
+      }
       if (severityFilter !== 'all' && f.severity.toLowerCase() !== severityFilter) {
         return false;
       }
@@ -136,10 +236,34 @@ export function BugDetectionView({
       }
       return true;
     });
-  }, [findings, severityFilter, languageFilter, fileFilter, searchQuery]);
+  }, [visibleBaseFindings, statusFilter, severityFilter, languageFilter, fileFilter, searchQuery]);
 
   const selectedFinding =
     filteredFindings.find((f) => f.id === activeFindingId) ?? filteredFindings[0] ?? null;
+
+  const handleStatusUpdate = async (
+    findingId: number,
+    nextStatus: string,
+    reason?: string | null
+  ) => {
+    setUpdatingFindingId(findingId);
+    setRepairGenError(null);
+    try {
+      const updated = await apiClient.updateFinding(findingId, {
+        status: nextStatus,
+        dismissal_reason: reason ?? null,
+      });
+      setFindings((prev) => prev.map((f) => (f.id === findingId ? updated : f)));
+      setDismissReason('');
+      onFindingMutated?.();
+    } catch (err) {
+      setRepairGenError(
+        err instanceof ApiClientError ? err.message : 'Failed to update finding status.'
+      );
+    } finally {
+      setUpdatingFindingId(null);
+    }
+  };
 
   if (projects.length === 0) {
     return (
@@ -169,7 +293,7 @@ export function BugDetectionView({
             <p className="card-subtitle">
               {selectedAnalysisId !== null
                 ? `Showing findings for Analysis #${selectedAnalysisId} only`
-                : 'Showing aggregated findings across all analyses for this project'}
+                : 'Persistent finding lifecycle across analyses and verified repairs'}
             </p>
           </div>
 
@@ -203,10 +327,21 @@ export function BugDetectionView({
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void loadFindings()}
+              disabled={loading}
+              aria-label="Refresh findings"
+            >
+              <RefreshCw size={14} className={loading ? 'spin' : ''} />
+              <span>Refresh</span>
+            </button>
           </div>
         </div>
 
-        <div className="grid-3">
+        {/* Summary cards */}
+        <div className="bug-summary-grid" data-testid="bug-detection-summary">
           <div className="kv-item">
             <span className="kv-label">Total Findings</span>
             <span className="kv-value" data-testid="findings-total">
@@ -214,17 +349,58 @@ export function BugDetectionView({
             </span>
           </div>
           <div className="kv-item">
-            <span className="kv-label">Critical / High</span>
-            <span className="kv-value">
-              {counts.critical} Critical · {counts.high} High
+            <span className="kv-label">Active Bugs</span>
+            <span className="kv-value" data-testid="findings-active">
+              {counts.active}
             </span>
           </div>
           <div className="kv-item">
-            <span className="kv-label">Medium / Low / Info</span>
-            <span className="kv-value">
-              {counts.medium} Med · {counts.low} Low · {counts.informational} Info
+            <span className="kv-label">Resolved Bugs</span>
+            <span className="kv-value" data-testid="findings-resolved">
+              {counts.resolved}
             </span>
           </div>
+          <div className="kv-item">
+            <span className="kv-label">Critical Active Bugs</span>
+            <span className="kv-value" data-testid="findings-critical-active">
+              {counts.critical}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-label">High Active Bugs</span>
+            <span className="kv-value" data-testid="findings-high-active">
+              {counts.high}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-label">Medium Active Bugs</span>
+            <span className="kv-value" data-testid="findings-medium-active">
+              {counts.medium}
+            </span>
+          </div>
+          <div className="kv-item">
+            <span className="kv-label">Low Active Bugs</span>
+            <span className="kv-value" data-testid="findings-low-active">
+              {counts.low}
+            </span>
+          </div>
+        </div>
+
+        {/* Status Filter Tabs */}
+        <div className="finding-status-tabs" role="tablist" aria-label="Filter by resolution status">
+          {STATUS_FILTER_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === opt.id}
+              className={`finding-filter-pill ${statusFilter === opt.id ? 'active' : ''}`}
+              onClick={() => setStatusFilter(opt.id)}
+            >
+              <span>{opt.label}</span>
+              <span className="finding-filter-count">{counts.byStatus[opt.id] ?? 0}</span>
+            </button>
+          ))}
         </div>
 
         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -338,7 +514,7 @@ export function BugDetectionView({
           <div className="empty-state">
             <h3 className="empty-title">No Findings Match Current Filters</h3>
             <p className="empty-desc">
-              Run Code Analysis on an indexed project or adjust your severity/file filters.
+              Run Code Analysis on an indexed project or adjust your status/severity/file filters.
             </p>
           </div>
         </section>
@@ -350,10 +526,12 @@ export function BugDetectionView({
               {filteredFindings.map((finding) => {
                 const isSelected = selectedFinding?.id === finding.id;
                 const chipClass = SEVERITY_BADGE_CLASS[finding.severity.toLowerCase()] ?? '';
+                const statusMeta = getStatusMeta(finding.status);
                 return (
                   <button
                     key={finding.id}
                     type="button"
+                    data-testid={`finding-card-${finding.id}`}
                     onClick={() => setActiveFindingId(finding.id)}
                     className="kv-item"
                     style={{
@@ -362,17 +540,32 @@ export function BugDetectionView({
                         ? '1px solid var(--brand-primary)'
                         : '1px solid var(--border-color)',
                       background: isSelected ? 'var(--brand-soft)' : 'var(--bg-subtle)',
+                      gap: '6px',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        alignItems: 'flex-start',
+                        flexWrap: 'wrap',
+                      }}
+                    >
                       <span className="kv-value">{finding.title}</span>
-                      <span className={`status-chip ${chipClass}`}>{finding.severity}</span>
+                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span className={`status-chip ${chipClass}`}>{finding.severity}</span>
+                        <span className={`finding-status-badge ${statusMeta.badgeClass}`}>
+                          {statusMeta.label}
+                        </span>
+                      </div>
                     </div>
                     <span className="card-subtitle">
                       {finding.relative_path ?? 'Unknown file'}
                       {finding.line_start ? `:${finding.line_start}` : ''}
                       {finding.column_number ? `:${finding.column_number}` : ''} ·{' '}
-                      {finding.detection_source}
+                      {finding.detection_source} · Updated{' '}
+                      {formatFindingTimestamp(finding.updated_at ?? finding.created_at)}
                     </span>
                   </button>
                 );
@@ -390,7 +583,11 @@ export function BugDetectionView({
                     <span className="kv-value">
                       {selectedFinding.relative_path ?? 'N/A'}
                       {selectedFinding.line_start ? ` (Line ${selectedFinding.line_start}` : ''}
-                      {selectedFinding.column_number ? `, Col ${selectedFinding.column_number})` : selectedFinding.line_start ? ')' : ''}
+                      {selectedFinding.column_number
+                        ? `, Col ${selectedFinding.column_number})`
+                        : selectedFinding.line_start
+                          ? ')'
+                          : ''}
                     </span>
                   </div>
                   <div className="kv-item">
@@ -402,7 +599,45 @@ export function BugDetectionView({
                         : ''}
                     </span>
                   </div>
+                  <div className="kv-item">
+                    <span className="kv-label">Resolution Status</span>
+                    <span className="kv-value">
+                      <span
+                        className={`finding-status-badge ${getStatusMeta(selectedFinding.status).badgeClass}`}
+                      >
+                        {getStatusMeta(selectedFinding.status).label}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="kv-item">
+                    <span className="kv-label">Last Updated</span>
+                    <span className="kv-value">
+                      {formatFindingTimestamp(
+                        selectedFinding.updated_at ?? selectedFinding.created_at
+                      )}
+                    </span>
+                  </div>
                 </div>
+
+                {selectedFinding.resolved_at && (
+                  <div className="alert alert-success">
+                    <div className="alert-body">
+                      <CheckCircle2 size={16} />
+                      <span>
+                        Resolved on {formatFindingTimestamp(selectedFinding.resolved_at)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {selectedFinding.dismissal_reason && (
+                  <div className="kv-item">
+                    <span className="kv-label">Dismissal Reason</span>
+                    <span className="kv-value" style={{ fontWeight: 400 }}>
+                      {selectedFinding.dismissal_reason}
+                    </span>
+                  </div>
+                )}
 
                 <div className="kv-item">
                   <span className="kv-label">Explanation</span>
@@ -429,14 +664,71 @@ export function BugDetectionView({
                   </div>
                 )}
 
-                {selectedFinding.project_id !== null &&
-                  selectedFinding.project_file_id !== null &&
-                  onRepairGenerated && (
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                  }}
+                >
+                  {selectedFinding.status !== 'dismissed' &&
+                    selectedFinding.status !== 'resolved' && (
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <input
+                          type="text"
+                          aria-label="Dismissal reason"
+                          placeholder="Optional dismissal reason..."
+                          value={dismissReason}
+                          onChange={(e) => setDismissReason(e.target.value)}
+                          style={{
+                            padding: '7px 10px',
+                            borderRadius: '8px',
+                            border: '1px solid var(--border-strong)',
+                            fontSize: '12.5px',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={updatingFindingId === selectedFinding.id}
+                          onClick={() =>
+                            void handleStatusUpdate(
+                              selectedFinding.id,
+                              'dismissed',
+                              dismissReason.trim() || 'Dismissed by user'
+                            )
+                          }
+                        >
+                          <XCircle size={14} />
+                          <span>Dismiss</span>
+                        </button>
+                      </div>
+                    )}
+
+                  {(selectedFinding.status === 'dismissed' ||
+                    selectedFinding.status === 'resolved') && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={updatingFindingId === selectedFinding.id}
+                      onClick={() => void handleStatusUpdate(selectedFinding.id, 'reopened')}
+                    >
+                      <RotateCcw size={14} />
+                      <span>Reopen Finding</span>
+                    </button>
+                  )}
+
+                  {selectedFinding.project_id !== null &&
+                    selectedFinding.project_file_id !== null &&
+                    onRepairGenerated && (
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={generatingFindingId !== null}
+                        disabled={
+                          generatingFindingId !== null || selectedFinding.status === 'resolved'
+                        }
                         onClick={async () => {
                           if (
                             selectedFinding.project_id === null ||
@@ -473,11 +765,13 @@ export function BugDetectionView({
                         <span>
                           {generatingFindingId === selectedFinding.id
                             ? 'Generating Repair...'
-                            : 'Generate AI Repair'}
+                            : selectedFinding.status === 'resolved'
+                              ? 'Already Resolved'
+                              : 'Generate AI Repair'}
                         </span>
                       </button>
-                    </div>
-                  )}
+                    )}
+                </div>
               </div>
             )}
           </section>
