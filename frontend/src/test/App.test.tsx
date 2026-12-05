@@ -420,7 +420,7 @@ describe('FIXMATE AI Dashboard', () => {
     });
   });
 
-  it('navigates to Coming Soon modules without fabricated data', async () => {
+  it('navigates to History Coming Soon and implemented Settings modules accurately', async () => {
     vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
     vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
     vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
@@ -433,8 +433,15 @@ describe('FIXMATE AI Dashboard', () => {
       expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
     });
 
-    await userEvent.click(screen.getByRole('button', { name: /analytics/i }));
+    await userEvent.click(screen.getByRole('button', { name: /history/i }));
     expect(screen.getByText('Coming Soon — Phase 2')).toBeInTheDocument();
+
+    const settingsBtn = screen.getByRole('button', { name: /^settings$/i });
+    expect(settingsBtn).not.toHaveTextContent(/soon/i);
+    await userEvent.click(settingsBtn);
+    expect(screen.getByText('Environment & API Configuration')).toBeInTheDocument();
+    expect(screen.getByText('AI Security Policy')).toBeInTheDocument();
+    expect(screen.queryByText('Coming Soon — Phase 2')).not.toBeInTheDocument();
   });
 
   it('runs Code Analysis scan and views filtered Bug Detection findings', async () => {
@@ -1497,5 +1504,275 @@ describe('FIXMATE AI Dashboard', () => {
     await userEvent.click(await screen.findByRole('button', { name: /rollback repair/i }));
     await userEvent.click(screen.getByRole('button', { name: /^confirm$/i }));
     expect(await screen.findByText(/Repair #301 rolled back/i)).toBeInTheDocument();
+  });
+
+  it('renders Analytics dashboard from real backend APIs, handles project switching, empty, and error states', async () => {
+    const projectA: ProjectRead = {
+      id: 1,
+      name: 'alpha-api',
+      root_path: 'D:/FIXMATE-AI/workspaces/alpha-api',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 12,
+      created_at: '2026-12-02T10:00:00Z',
+      updated_at: '2026-12-02T10:00:00Z',
+    };
+    const analysisA: CodeAnalysisRead = {
+      id: 51,
+      project_id: 1,
+      status: 'completed',
+      trigger_source: 'manual',
+      gemini_status: 'skipped',
+      error_message: null,
+      summary: '2 findings',
+      total_files_scanned: 12,
+      total_findings: 2,
+      started_at: '2026-12-02T11:00:00Z',
+      completed_at: '2026-12-02T11:00:05Z',
+      created_at: '2026-12-02T11:00:00Z',
+    };
+    const findingsA: BugFindingRead[] = [
+      {
+        id: 101,
+        analysis_id: 51,
+        project_id: 1,
+        project_file_id: 10,
+        relative_path: 'app.py',
+        language: 'Python',
+        title: 'Null dereference',
+        description: 'None access',
+        severity: 'high',
+        category: 'data-flow',
+        rule_id: 'DF001',
+        detection_source: 'Static Analysis',
+        suggested_resolution: 'Guard None',
+        line_start: 4,
+        line_end: 4,
+        column_number: 1,
+        status: 'open',
+        confidence: 0.9,
+        created_at: '2026-12-02T11:00:05Z',
+      },
+      {
+        id: 102,
+        analysis_id: 51,
+        project_id: 1,
+        project_file_id: 10,
+        relative_path: 'app.py',
+        language: 'Python',
+        title: 'Unused var',
+        description: 'Unused',
+        severity: 'low',
+        category: 'maintainability',
+        rule_id: 'PY001',
+        detection_source: 'Static Analysis',
+        suggested_resolution: 'Remove',
+        line_start: 8,
+        line_end: 8,
+        column_number: 1,
+        status: 'open',
+        confidence: 0.9,
+        created_at: '2026-12-02T11:00:05Z',
+      },
+      {
+        id: 103,
+        analysis_id: 51,
+        project_id: 1,
+        project_file_id: 10,
+        relative_path: 'app.py',
+        language: 'Python',
+        title: 'Resolved issue',
+        description: 'Already fixed',
+        severity: 'critical',
+        category: 'security',
+        rule_id: 'PY010',
+        detection_source: 'Static Analysis',
+        suggested_resolution: 'Fixed',
+        line_start: 12,
+        line_end: 12,
+        column_number: 1,
+        status: 'resolved',
+        confidence: 0.9,
+        created_at: '2026-12-02T11:00:05Z',
+      },
+    ];
+    const repairA: RepairRead = {
+      id: 201,
+      bug_finding_id: 101,
+      project_id: 1,
+      project_name: 'alpha-api',
+      project_file_id: 10,
+      relative_path: 'app.py',
+      language: 'Python',
+      analysis_id: 51,
+      finding_title: 'Null dereference',
+      finding_severity: 'high',
+      finding_rule_id: 'DF001',
+      finding_line_start: 4,
+      summary: 'Guard None',
+      patch_diff: '--- a\n+++ b',
+      status: 'applied',
+      verified_by_tests: true,
+      original_sha256: 'aaa',
+      proposed_sha256: 'bbb',
+      explanation: null,
+      expected_impact: null,
+      potential_risks: null,
+      verification_recommendations: null,
+      generation_status: 'generated',
+      approval_status: 'approved',
+      application_status: 'applied',
+      verification_status: 'passed',
+      verification_summary: 'Passed',
+      error_message: null,
+      applied_at: '2026-12-02T11:05:00Z',
+      rolled_back_at: null,
+      created_at: '2026-12-02T11:04:00Z',
+      updated_at: '2026-12-02T11:05:00Z',
+    };
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue({
+      total_projects: 1,
+      total_analyses: 1,
+      total_open_findings: 2,
+      total_repairs: 1,
+      recent_analyses: [analysisA],
+    });
+    vi.mocked(apiClient.listProjects).mockResolvedValue([projectA]);
+    vi.mocked(apiClient.listAnalyses).mockResolvedValueOnce([]).mockResolvedValueOnce([analysisA]);
+    vi.mocked(apiClient.listRepairs).mockResolvedValueOnce([]).mockResolvedValueOnce([repairA]);
+    vi.mocked(apiClient.listProjectFindings).mockResolvedValueOnce(findingsA);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    const analyticsBtn = screen.getByRole('button', { name: /^analytics$/i });
+    expect(analyticsBtn).not.toHaveTextContent(/soon/i);
+    await userEvent.click(analyticsBtn);
+
+    expect(await screen.findByText('Analytics & Telemetry')).toBeInTheDocument();
+    expect(screen.queryByText('Coming Soon — Phase 2')).not.toBeInTheDocument();
+    expect(await screen.findByText('No Repairs Generated Yet')).toBeInTheDocument();
+
+    // Switch project scope to alpha-api -> real open findings, severity, repair rate, and timeline render
+    await userEvent.selectOptions(screen.getByLabelText('Analytics Project Scope'), '1');
+    expect(await screen.findByTestId('analytics-sev-high')).toHaveTextContent('1');
+    expect(screen.getByTestId('analytics-sev-low')).toHaveTextContent('1');
+    expect(screen.getByTestId('analytics-sev-critical')).toHaveTextContent('0');
+    expect(screen.getByTestId('analytics-finding-count')).toHaveTextContent('2');
+    expect(screen.getByTestId('analytics-repair-rate')).toHaveTextContent('100%');
+    expect(screen.getByTestId('analytics-activity-list')).toHaveTextContent('Analysis #51');
+
+    // Error & Retry state
+    vi.mocked(apiClient.listAnalyses).mockRejectedValueOnce(new Error('Network down'));
+    await userEvent.click(screen.getByRole('button', { name: /^refresh$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Unable to load analytics metrics from the backend.'
+    );
+  });
+
+  it('ignores stale out-of-order responses when switching projects in Analytics', async () => {
+    const project1: ProjectRead = {
+      id: 1,
+      name: 'proj-one',
+      root_path: 'D:/FIXMATE-AI/workspaces/proj-one',
+      repository_url: null,
+      language: 'Python',
+      description: null,
+      status: 'active',
+      file_count: 5,
+      created_at: '2026-12-02T10:00:00Z',
+      updated_at: '2026-12-02T10:00:00Z',
+    };
+    const project2: ProjectRead = {
+      id: 2,
+      name: 'proj-two',
+      root_path: 'D:/FIXMATE-AI/workspaces/proj-two',
+      repository_url: null,
+      language: 'TypeScript',
+      description: null,
+      status: 'active',
+      file_count: 9,
+      created_at: '2026-12-02T10:05:00Z',
+      updated_at: '2026-12-02T10:05:00Z',
+    };
+
+    let resolveP1!: (v: CodeAnalysisRead[]) => void;
+    const p1Promise = new Promise<CodeAnalysisRead[]>((res) => {
+      resolveP1 = res;
+    });
+
+    vi.mocked(apiClient.getHealth).mockResolvedValue(mockHealth);
+    vi.mocked(apiClient.getSystemInfo).mockResolvedValue(mockSystemInfo);
+    vi.mocked(apiClient.getAIStatus).mockResolvedValue(mockAIUnconfigured);
+    vi.mocked(apiClient.getSystemOverview).mockResolvedValue(mockEmptyOverview);
+    vi.mocked(apiClient.listProjects).mockResolvedValue([project1, project2]);
+    vi.mocked(apiClient.listAnalyses)
+      .mockResolvedValueOnce([]) // initial All Projects load
+      .mockReturnValueOnce(p1Promise) // Project 1 slow response
+      .mockResolvedValueOnce([
+        {
+          id: 77,
+          project_id: 2,
+          status: 'completed',
+          trigger_source: 'manual',
+          gemini_status: 'skipped',
+          error_message: null,
+          summary: '1 finding',
+          total_files_scanned: 9,
+          total_findings: 1,
+          started_at: '2026-12-02T12:00:00Z',
+          completed_at: '2026-12-02T12:00:02Z',
+          created_at: '2026-12-02T12:00:00Z',
+        },
+      ]); // Project 2 fast response
+    vi.mocked(apiClient.listRepairs).mockResolvedValue([]);
+    vi.mocked(apiClient.listProjectFindings).mockResolvedValue([]);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('topbar-backend-status')).toHaveTextContent('Backend Connected');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /^analytics$/i }));
+    await screen.findByText('Analytics & Telemetry');
+
+    const scopeSelect = screen.getByLabelText('Analytics Project Scope');
+    await userEvent.selectOptions(scopeSelect, '1');
+    await userEvent.selectOptions(scopeSelect, '2');
+
+    // Project 2 finishes and renders
+    expect(await screen.findByTestId('analytics-activity-list')).toHaveTextContent('Analysis #77');
+
+    // Now stale Project 1 resolves out of order -> must NOT overwrite Project 2!
+    resolveP1([
+      {
+        id: 11,
+        project_id: 1,
+        status: 'completed',
+        trigger_source: 'manual',
+        gemini_status: 'skipped',
+        error_message: null,
+        summary: 'stale',
+        total_files_scanned: 5,
+        total_findings: 1,
+        started_at: '2026-12-02T11:00:00Z',
+        completed_at: '2026-12-02T11:00:02Z',
+        created_at: '2026-12-02T11:00:00Z',
+      },
+    ]);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('analytics-activity-list')).toHaveTextContent('Analysis #77');
+      expect(screen.getByTestId('analytics-activity-list')).not.toHaveTextContent('Analysis #11');
+      expect(screen.getByTestId('analytics-project-count')).toHaveTextContent('proj-two');
+    });
   });
 });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiClientError, apiClient } from './api/client';
+import { AnalyticsView } from './components/AnalyticsView';
 import { BugDetectionView } from './components/BugDetectionView';
 import { CodeAnalysisView } from './components/CodeAnalysisView';
 import { CodeRepairsView } from './components/CodeRepairsView';
@@ -30,8 +31,6 @@ const COMING_SOON_DESCRIPTIONS: Record<string, string> = {
     'Automated defect localization, severity scoring, and root-cause diagnostics are scheduled for Phase 2.',
   'code-repairs':
     'Autonomous patch generation, diff review, and test-verified code repair are scheduled for Phase 2.',
-  analytics:
-    'Real repair success rates, latency metrics, and defect trends will be computed from live runs in Phase 2.',
   history:
     'Audit logs of past scans, applied patches, and rollback checkpoints are scheduled for Phase 2.',
 };
@@ -272,6 +271,15 @@ export function App() {
             />
           )}
 
+          {activeSection === 'analytics' && (
+            <AnalyticsView
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              overview={overview}
+              onSelectProject={setSelectedProjectId}
+            />
+          )}
+
           {activeSection === 'settings' && (
             <SettingsView systemInfo={systemInfo} aiStatus={aiStatus} />
           )}
@@ -281,6 +289,7 @@ export function App() {
             activeSection !== 'code-analysis' &&
             activeSection !== 'bug-detection' &&
             activeSection !== 'code-repairs' &&
+            activeSection !== 'analytics' &&
             activeSection !== 'settings' && (
             <ComingSoonView
               moduleName={activeNav.label}
