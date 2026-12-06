@@ -113,7 +113,7 @@ export function createProxyHandler(fetchImpl = fetch) {
       method === 'GET' || method === 'HEAD' ? undefined : await readRequestBody(req);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 28000);
+    const timer = setTimeout(() => controller.abort(), 55000);
 
     try {
       const upstream = await fetchImpl(targetUrl, {

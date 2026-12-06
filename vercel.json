@@ -6,7 +6,7 @@
   "outputDirectory": "frontend/dist",
   "functions": {
     "api/proxy.js": {
-      "maxDuration": 30
+      "maxDuration": 60
     }
   },
   "rewrites": [

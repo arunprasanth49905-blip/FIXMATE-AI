@@ -191,4 +191,35 @@ describe('API client production URL, same-origin proxy, and CSRF handling', () =
     expect(headersSent['Retry-After']).toBe('5');
     expect((sentBody as { error: { code: string } }).error.code).toBe('BACKEND_TIMEOUT');
   });
+
+  it('returns 502 BACKEND_UNREACHABLE when upstream fetch rejects with network error', async () => {
+    vi.stubEnv('RENDER_API_URL', 'https://fixmate-backend.onrender.com');
+    const upstreamFetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
+    const handler = createProxyHandler(upstreamFetch as unknown as typeof fetch);
+
+    let sentStatus = 0;
+    let sentBody: unknown = null;
+    const mockRes = {
+      setHeader: () => {},
+      status: (code: number) => {
+        sentStatus = code;
+        return {
+          json: (b: unknown) => {
+            sentBody = b;
+          },
+          send: (b: unknown) => {
+            sentBody = b;
+          },
+        };
+      },
+    };
+
+    await handler(
+      { method: 'GET', query: { path: 'health' }, headers: {} },
+      mockRes
+    );
+
+    expect(sentStatus).toBe(502);
+    expect((sentBody as { error: { code: string } }).error.code).toBe('BACKEND_UNREACHABLE');
+  });
 });

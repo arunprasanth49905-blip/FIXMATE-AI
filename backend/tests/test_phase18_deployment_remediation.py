@@ -736,17 +736,16 @@ def test_post_restart_create_upload_delete_file_recovery_and_isolation(tmp_path:
 
 
 def test_render_startup_separates_migrations_and_preserves_health_and_config(tmp_path: Path) -> None:
-    """Step 3A.18: Render startCommand runs uvicorn without Alembic; startup never auto-migrates."""
+    """Phase 8 Step 4: Render Free uses ephemeral SQLite + STORAGE_BACKEND=local and initializes schema."""
     repo_root = BACKEND_DIR.parent
     render_yaml = (repo_root / "render.yaml").read_text(encoding="utf-8")
-    assert "startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT" in render_yaml
-    assert "alembic" not in [
-        line.strip() for line in render_yaml.splitlines() if "startCommand:" in line
-    ][0]
+    assert "startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT" in render_yaml
     assert "buildCommand: pip install -r requirements.txt" in render_yaml
     assert "healthCheckPath: /api/v1/health" in render_yaml
-    assert "value: supabase" in render_yaml
-    assert "value: fixmate-workspaces" in render_yaml
+    assert "value: sqlite:///./fixmate.db" in render_yaml
+    assert "value: local" in render_yaml
+    assert "SUPABASE_URL" not in render_yaml
+    assert "SUPABASE_SERVICE_ROLE_KEY" not in render_yaml
     assert 'value: \'["/opt/render/project/src/workspaces"]\'' in render_yaml
 
     # Alembic configuration remains intact at 0006 head
@@ -754,7 +753,7 @@ def test_render_startup_separates_migrations_and_preserves_health_and_config(tmp
     assert "script_location = alembic" in alembic_ini
     assert (BACKEND_DIR / "alembic" / "versions" / "0006_add_missing_foreign_keys.py").is_file()
 
-    # Production startup on an unmigrated DB does NOT invoke alembic.command.upgrade and fails fast
+    # Production FastAPI app startup does NOT auto-migrate an unmigrated DB (fails fast)
     empty_db = tmp_path / "unmigrated.db"
     ws = tmp_path / "ws"
     ws.mkdir(parents=True, exist_ok=True)
@@ -762,6 +761,7 @@ def test_render_startup_separates_migrations_and_preserves_health_and_config(tmp
         app_env="production",
         debug=False,
         database_url=build_sqlite_url(str(empty_db)),
+        storage_backend="local",
         cors_origins=["https://fixmate-ai-psi.vercel.app"],
         allowed_workspace_roots=[str(ws)],
         jwt_secret_key=TEST_JWT_SECRET,
@@ -775,7 +775,7 @@ def test_render_startup_separates_migrations_and_preserves_health_and_config(tmp
                 pass
         mock_upgrade.assert_not_called()
 
-    # Pre-migrated DB starts cleanly without running Alembic and exposes /api/v1/health
+    # After alembic upgrade head, production app starts cleanly in local SQLite mode
     cfg = Config(str(BACKEND_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
     cfg.set_main_option("sqlalchemy.url", build_sqlite_url(str(empty_db)))
@@ -787,4 +787,5 @@ def test_render_startup_separates_migrations_and_preserves_health_and_config(tmp
             health = client.get("/api/v1/health")
             assert health.status_code == 200
             assert health.json()["status"] == "healthy"
+            assert health.json()["database"]["engine"] == "sqlite"
         mock_upgrade.assert_not_called()
