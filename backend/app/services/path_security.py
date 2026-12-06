@@ -348,6 +348,71 @@ class PathSecurityService:
 
         return canonical
 
+    def ensure_managed_project_root(self, raw_path: str) -> Path:
+        """Safely validate and recreate a missing project directory inside an allowed workspace root."""
+        err = _has_forbidden_raw_syntax(raw_path)
+        if err:
+            raise AppException(message=err, code="INVALID_PATH", status_code=400)
+
+        candidate = Path(raw_path.strip())
+        if ".." in candidate.parts:
+            raise AppException(
+                message="Path traversal ('..') is not permitted in project root path.",
+                code="PATH_TRAVERSAL_FORBIDDEN",
+                status_code=400,
+            )
+
+        if not candidate.is_absolute():
+            raise AppException(
+                message="Project root path must be an absolute path inside an allowed workspace.",
+                code="INVALID_PATH",
+                status_code=400,
+            )
+
+        reserved_err = _check_reserved_windows_names(candidate.parts)
+        if reserved_err:
+            raise AppException(message=reserved_err, code="INVALID_PATH", status_code=400)
+
+        self.ensure_default_workspace()
+        workspace_roots = self.get_validated_workspace_roots()
+
+        matching_ws: Optional[Path] = None
+        for ws in workspace_roots:
+            if _is_within_directory(candidate, ws):
+                matching_ws = ws
+                break
+
+        if matching_ws is None:
+            raise AppException(
+                message="Project root path is outside the allowed workspace boundaries.",
+                code="WORKSPACE_BOUNDARY_VIOLATION",
+                status_code=403,
+            )
+
+        rel_from_ws = Path(os.path.normcase(os.path.abspath(str(candidate)))).relative_to(
+            Path(os.path.normcase(os.path.abspath(str(matching_ws))))
+        )
+        current = matching_ws
+        for part in rel_from_ws.parts:
+            current = current / part
+            if is_symlink_or_reparse_point(current):
+                raise AppException(
+                    message="Symbolic links and junctions are not permitted in project paths.",
+                    code="SYMLINK_FORBIDDEN",
+                    status_code=403,
+                )
+            if current.exists() and not current.is_dir():
+                raise AppException(
+                    message="Project root path must be a directory.",
+                    code="INVALID_PATH",
+                    status_code=400,
+                )
+
+        if not candidate.exists():
+            candidate.mkdir(parents=True, exist_ok=True)
+
+        return self.validate_project_root(str(candidate))
+
     def validate_relative_path(self, raw_rel_path: str) -> str:
         """Validate and normalize a relative file path inside a project."""
         err = _has_forbidden_raw_syntax(raw_rel_path)

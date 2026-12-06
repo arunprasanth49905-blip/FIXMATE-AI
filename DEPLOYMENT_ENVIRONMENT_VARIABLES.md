@@ -12,7 +12,7 @@ All backend variables are server-side only. Never expose them via `VITE_` variab
 | `PORT` | Optional | No | `8001` | Injected by Render (`$PORT`) | Do not hardcode in Render start command |
 | `CORS_ORIGINS` | Required | No | `["http://localhost:5173"]` | `["https://<your-vercel-app>.vercel.app"]` | Explicit frontend origin(s); `*` is rejected in production |
 | `LOG_LEVEL` | Optional | No | `INFO` | `INFO` | Logging verbosity |
-| `DATABASE_URL` | Required | **Yes** | `sqlite:///./fixmate.db` | `postgresql://postgres.<ref>:<pw>@<host>:6543/postgres` | Supabase PostgreSQL connection string (`sync: false`); TLS (`sslmode=require`) enforced for remote hosts |
+| `DATABASE_URL` | Required | **Yes** | `sqlite:///./fixmate.db` | `postgresql://postgres.<ref>:<pw>@aws-0-<region>.pooler.supabase.com:5432/postgres` | Supabase **Session Pooler** URI (port `5432`, `*.pooler.supabase.com`, IPv4-compatible for Render Free & Alembic); TLS (`sslmode=require`) enforced (`sync: false`) |
 | `STORAGE_BACKEND` | Required | No | `local` | `supabase` | `local` uses local `workspaces/`; `supabase` syncs project files to private Supabase Storage |
 | `SUPABASE_URL` | Required (`supabase`) | No | Leave unset | `https://<your-project-ref>.supabase.co` | Supabase project URL (`sync: false`) |
 | `SUPABASE_SERVICE_ROLE_KEY` | Required (`supabase`) | **Yes** | Leave unset | Set in Render Dashboard (`sync: false`) | Server-only Supabase service-role key; never expose to browser |

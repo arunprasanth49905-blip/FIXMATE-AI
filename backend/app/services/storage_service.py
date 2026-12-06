@@ -252,8 +252,7 @@ class StorageService:
         """Ensure ephemeral local workspace matches active project files in Supabase Storage."""
         if not self.is_remote:
             return
-        project_root = path_security.validate_project_root(project.root_path)
-        project_root.mkdir(parents=True, exist_ok=True)
+        project_root = path_security.ensure_managed_project_root(project.root_path)
 
         files = list(
             db.scalars(

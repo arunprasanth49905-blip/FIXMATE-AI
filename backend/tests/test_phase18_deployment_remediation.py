@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 from unittest.mock import MagicMock, patch
 
 from alembic import command
@@ -520,3 +521,215 @@ def test_workspace_hydration_hash_reconciliation_failures_and_security(tmp_path:
                 storage.hydrate_local_workspace(db, proj, path_sec, relative_paths=["escape.py"])
 
     engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Phase 8 Step 3A.11: Safe Workspace Recovery After Render Restart (Tests A-H)
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_recovery_recreates_missing_project_dir_and_restores_from_supabase(
+    tmp_path: Path,
+) -> None:
+    """Tests A, B, C, G, H: Missing dir recreated, Supabase restored, idempotent, failure safe."""
+    store: dict[str, bytes] = {}
+    settings = _make_supa_settings(tmp_path, "recovery_e2e.db")
+    fail_get = {"active": False}
+
+    def _injector(method, key):
+        if method == "get" and fail_get["active"]:
+            return httpx.ConnectError("storage unreachable")
+        return None
+
+    with patch("app.services.storage_service.httpx.Client", _make_mock_http_class(store, fail_on=_injector)):
+        app = create_app(settings)
+        with TestClient(app) as client:
+            login_test_client(client, TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD)
+            proj = client.post("/api/v1/projects", json={"name": "RestartProj", "language": "Python"}).json()
+            pid = proj["id"]
+            proj_dir = Path(proj["root_path"])
+            code_text = "def f(x):\n    return eval(x)\n"
+            fobj = client.post(
+                f"/api/v1/projects/{pid}/files/create",
+                json={"relative_path": "sub/vuln.py", "content": code_text},
+            ).json()
+
+            # Test C: Existing workspace hydrates/reads cleanly
+            read_ok = client.get(f"/api/v1/projects/{pid}/files/{fobj['id']}/content")
+            assert read_ok.status_code == 200
+            assert read_ok.json()["content"] == code_text
+
+            # Test A & B: Simulate full ephemeral container wipe of project root directory
+            shutil.rmtree(proj_dir)
+            assert not proj_dir.exists()
+
+            # Test H: Storage download failure during recovery reports error cleanly
+            fail_get["active"] = True
+            failed_read = client.get(f"/api/v1/projects/{pid}/files/{fobj['id']}/content")
+            assert failed_read.status_code == 503
+            assert failed_read.json()["error"]["code"] == "STORAGE_UNAVAILABLE"
+
+            # Test A, B, G: Recovery recreates project directory, restores file, and is idempotent
+            fail_get["active"] = False
+            restored = client.get(f"/api/v1/projects/{pid}/files/{fobj['id']}/content")
+            assert restored.status_code == 200
+            assert restored.json()["content"] == code_text
+            assert proj_dir.is_dir()
+            assert (proj_dir / "sub" / "vuln.py").read_text(encoding="utf-8") == code_text
+
+            # Test G: Repeated hydration (e.g. analyze + second read) is idempotent
+            ana = client.post(f"/api/v1/projects/{pid}/analyze", json={"use_gemini": False})
+            assert ana.status_code == 201
+            assert ana.json()["total_findings"] == 1
+            files_after = client.get(f"/api/v1/projects/{pid}/files").json()
+            assert len(files_after) == 1
+
+
+def test_workspace_recovery_security_traversal_invalid_root_and_symlink(tmp_path: Path) -> None:
+    """Tests D, E, F: Reject outside-root traversal, invalid workspace roots, and symlinks."""
+    settings = _make_supa_settings(tmp_path, "recovery_sec.db")
+    path_sec = PathSecurityService(settings)
+    ws_root = Path(settings.allowed_workspace_roots[0])
+
+    # Test D: Path outside allowed workspace root and '..' traversal rejected
+    outside_dir = tmp_path / "outside_proj"
+    with pytest.raises(AppException) as out_exc:
+        path_sec.ensure_managed_project_root(str(outside_dir))
+    assert out_exc.value.code == "WORKSPACE_BOUNDARY_VIOLATION"
+    assert not outside_dir.exists()
+
+    with pytest.raises(AppException) as trav_exc:
+        path_sec.ensure_managed_project_root(str(ws_root / ".." / "escape"))
+    assert trav_exc.value.code == "PATH_TRAVERSAL_FORBIDDEN"
+
+    # Test F: Missing/invalid configured ALLOWED_WORKSPACE_ROOTS rejected
+    missing_root = tmp_path / "does_not_exist"
+    bad_settings = Settings(
+        app_env="test",
+        database_url=settings.database_url,
+        allowed_workspace_roots=[str(missing_root)],
+    )
+    with pytest.raises(AppException) as bad_exc:
+        PathSecurityService(bad_settings).ensure_managed_project_root(str(missing_root / "proj"))
+    assert bad_exc.value.code == "INVALID_WORKSPACE_ROOT"
+
+    # Test E: Symlink escape inside workspace root rejected
+    outside_target = tmp_path / "external_target"
+    outside_target.mkdir(parents=True, exist_ok=True)
+    sym_proj = ws_root / "sym_proj"
+    try:
+        os.symlink(outside_target, sym_proj, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symbolic link creation requires elevated privileges on this Windows host.")
+
+    with pytest.raises(AppException) as sym_exc:
+        path_sec.ensure_managed_project_root(str(sym_proj / "nested"))
+    assert sym_exc.value.code == "SYMLINK_FORBIDDEN"
+
+
+def test_post_restart_create_upload_delete_file_recovery_and_isolation(tmp_path: Path) -> None:
+    """Step 3A.13: create, upload, and delete work after Render workspace wipe with full security."""
+    store: dict[str, bytes] = {}
+    settings = _make_supa_settings(tmp_path, "file_ops_restart.db")
+    fault = {"post": False, "delete": False}
+
+    def _injector(method, key):
+        if method == "post" and fault["post"]:
+            return httpx.ConnectError("upload down")
+        if method == "delete" and fault["delete"]:
+            return 503
+        return None
+
+    with patch("app.services.storage_service.httpx.Client", _make_mock_http_class(store, fail_on=_injector)):
+        app = create_app(settings)
+        with TestClient(app) as client:
+            login_test_client(client, TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD)
+            proj = client.post("/api/v1/projects", json={"name": "FileOpsRestart", "language": "Python"}).json()
+            pid = proj["id"]
+            proj_dir = Path(proj["root_path"])
+
+            # Seed one initial file, then wipe the entire project directory (restart simulation)
+            seed = client.post(
+                f"/api/v1/projects/{pid}/files/create",
+                json={"relative_path": "seed.py", "content": "x = 1\n"},
+            ).json()
+            shutil.rmtree(proj_dir)
+            assert not proj_dir.exists()
+
+            # 1. Create file after restart (first test storage failure leaves no DB/local state)
+            fault["post"] = True
+            fail_create = client.post(
+                f"/api/v1/projects/{pid}/files/create",
+                json={"relative_path": "created.py", "content": "y = 2\n"},
+            )
+            assert fail_create.status_code == 503
+            assert not (proj_dir / "created.py").exists()
+
+            fault["post"] = False
+            created = client.post(
+                f"/api/v1/projects/{pid}/files/create",
+                json={"relative_path": "created.py", "content": "y = 2\n"},
+            )
+            assert created.status_code == 201
+            assert (proj_dir / "created.py").read_text(encoding="utf-8") == "y = 2\n"
+            assert store[f"users/1/projects/{pid}/created.py"] == b"y = 2\n"
+
+            # 2. Wipe again -> Upload file after restart (and reject traversal)
+            shutil.rmtree(proj_dir)
+            assert not proj_dir.exists()
+            bad_trav = client.post(
+                f"/api/v1/projects/{pid}/files/create",
+                json={"relative_path": "../escape.py", "content": "bad\n"},
+            )
+            assert bad_trav.status_code == 400
+
+            uploaded = client.post(
+                f"/api/v1/projects/{pid}/files/upload",
+                json={"files": [{"relative_path": "uploaded.py", "content": "z = 3\n"}]},
+            )
+            assert uploaded.status_code == 201
+            assert uploaded.json()["uploaded_count"] == 1
+            assert (proj_dir / "uploaded.py").read_text(encoding="utf-8") == "z = 3\n"
+            assert store[f"users/1/projects/{pid}/uploaded.py"] == b"z = 3\n"
+
+            # 3. Wipe again -> Delete file after restart (first test delete failure, then cross-user, then owner)
+            shutil.rmtree(proj_dir)
+            assert not proj_dir.exists()
+
+            fault["delete"] = True
+            fail_del = client.delete(f"/api/v1/projects/{pid}/files/{seed['id']}")
+            assert fail_del.status_code == 502
+            assert any(f["id"] == seed["id"] for f in client.get(f"/api/v1/projects/{pid}/files").json())
+
+            # Cross-user access remains rejected
+            client.post("/api/v1/auth/logout")
+            client.post(
+                "/api/v1/auth/register",
+                json={
+                    "full_name": "Other User",
+                    "email": "other3a13@example.com",
+                    "password": "OtherUser123!",
+                    "confirm_password": "OtherUser123!",
+                },
+            )
+            login_test_client(client, "other3a13@example.com", "OtherUser123!")
+            fault["delete"] = False
+            assert client.delete(f"/api/v1/projects/{pid}/files/{seed['id']}").status_code == 403
+            assert f"users/1/projects/{pid}/seed.py" in store
+
+            # Owner deletes after restart cleanly & idempotently
+            client.post("/api/v1/auth/logout")
+            login_test_client(client, TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD)
+            del_ok = client.delete(f"/api/v1/projects/{pid}/files/{seed['id']}")
+            assert del_ok.status_code == 204
+            assert f"users/1/projects/{pid}/seed.py" not in store
+            seed_entry = next(f for f in client.get(f"/api/v1/projects/{pid}/files").json() if f["id"] == seed["id"])
+            assert seed_entry["status"] == "removed"
+            assert client.get(f"/api/v1/projects/{pid}/files/{seed['id']}/content").status_code == 404
+
+            # Repeated recovery (read uploaded.py after wipe) is safe and idempotent
+            shutil.rmtree(proj_dir)
+            up_id = uploaded.json()["files"][0]["id"]
+            read_again = client.get(f"/api/v1/projects/{pid}/files/{up_id}/content")
+            assert read_again.status_code == 200
+            assert read_again.json()["content"] == "z = 3\n"

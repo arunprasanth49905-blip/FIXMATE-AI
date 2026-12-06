@@ -362,7 +362,11 @@ class DomainService:
         storage: Optional["StorageService"] = None,
     ) -> ProjectFile:
         project = DomainService.get_project(db, project_id)
-        project_root = path_security.validate_project_root(project.root_path)
+        project_root = (
+            path_security.ensure_managed_project_root(project.root_path)
+            if storage is not None and storage.is_remote
+            else path_security.validate_project_root(project.root_path)
+        )
         safe_rel = path_security.validate_relative_path(payload.relative_path)
         raw_bytes = payload.content.encode("utf-8")
 
@@ -425,7 +429,11 @@ class DomainService:
             )
 
         project = DomainService.get_project(db, project_id)
-        project_root = path_security.validate_project_root(project.root_path)
+        project_root = (
+            path_security.ensure_managed_project_root(project.root_path)
+            if storage is not None and storage.is_remote
+            else path_security.validate_project_root(project.root_path)
+        )
 
         created_records: list[ProjectFile] = []
         created_paths: list[Path] = []
@@ -657,6 +665,7 @@ class DomainService:
         project_id: int,
         file_id: int,
         path_security: PathSecurityService,
+        storage: Optional["StorageService"] = None,
     ) -> None:
         project = DomainService.get_project(db, project_id)
         pf = db.get(ProjectFile, file_id)
@@ -666,26 +675,36 @@ class DomainService:
                 code="NOT_FOUND",
                 status_code=404,
             )
-        project_root = path_security.validate_project_root(project.root_path)
-        target = path_security.resolve_safe_file(project_root, pf.relative_path)
+        is_remote = storage is not None and storage.is_remote
+        project_root = (
+            path_security.ensure_managed_project_root(project.root_path)
+            if is_remote
+            else path_security.validate_project_root(project.root_path)
+        )
+        safe_rel = path_security.validate_relative_path(pf.relative_path)
+        candidate = project_root / safe_rel
+        target: Optional[Path] = None
+        if not is_remote or candidate.exists() or candidate.is_symlink():
+            target = path_security.resolve_safe_file(project_root, safe_rel)
 
         pf.status = "removed"
         project.updated_at = datetime.now(timezone.utc)
         _commit_or_raise(db)
 
-        try:
-            target.unlink()
-        except OSError as exc:
-            pf.status = "active"
+        if target is not None:
             try:
-                db.commit()
-            except SQLAlchemyError:
-                db.rollback()
-            raise AppException(
-                message="Failed to delete file from managed workspace.",
-                code="FILE_DELETE_ERROR",
-                status_code=500,
-            ) from exc
+                target.unlink()
+            except OSError as exc:
+                pf.status = "active"
+                try:
+                    db.commit()
+                except SQLAlchemyError:
+                    db.rollback()
+                raise AppException(
+                    message="Failed to delete file from managed workspace.",
+                    code="FILE_DELETE_ERROR",
+                    status_code=500,
+                ) from exc
 
     @staticmethod
     def create_analysis(db: Session, payload: CodeAnalysisCreate) -> CodeAnalysis:

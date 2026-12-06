@@ -263,7 +263,11 @@ async def delete_project_file(
         rel_path = DomainService.get_project_file(db, project_id, file_id).relative_path
         storage.delete_object(project.owner_id, project_id, rel_path, strict=True)
     DomainService.delete_project_file(
-        db, project_id, file_id, path_security=request.app.state.path_security
+        db,
+        project_id,
+        file_id,
+        path_security=request.app.state.path_security,
+        storage=storage,
     )
 
 
