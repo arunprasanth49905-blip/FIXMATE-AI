@@ -68,7 +68,7 @@ cd backend
 ### Backend on Render (`render.yaml` + Supabase Free)
 1. Create a free Supabase project (PostgreSQL database + private Storage bucket `fixmate-workspaces`).
 2. Connect this repository in the Render Dashboard (Blueprint or Web Service with Root Directory `backend`).
-3. Render builds with `pip install -r requirements.txt` and starts with `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+3. Render builds with `pip install -r requirements.txt` and starts with `uvicorn app.main:app --host 0.0.0.0 --port $PORT` (migrations are **not** run automatically on startup; run `alembic upgrade head` manually only after verifying Supabase connectivity, backup/recovery readiness, migration inventory, and explicit authorization).
 4. Health check endpoint: `/api/v1/health`.
 5. Set required environment variables in Render (`DATABASE_URL` for Supabase PostgreSQL, `STORAGE_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS=["https://<your-vercel-app>.vercel.app"]`). See [DEPLOYMENT_ENVIRONMENT_VARIABLES.md](DEPLOYMENT_ENVIRONMENT_VARIABLES.md).
 6. **Authentication & Same-Origin Proxy:** Current authentication supports email/password login (Google OAuth is not implemented). Vercel's `api/proxy.js` proxies `/api/v1/*` to `RENDER_API_URL` so `HttpOnly` access cookies and CSRF tokens stay first-party on the Vercel origin.
